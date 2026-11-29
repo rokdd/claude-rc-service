@@ -209,7 +209,7 @@ Settings at the top of the file (`yes`/`no`; they can also be set in `service.en
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `HANDOVER` | `yes` | Claude keeps a Handover section in `~/.claude/CLAUDE.md` current (state, open tasks, where things live), so another session can take over at any time. Longer write-ups go into Claude artifacts, linked there and read only when needed. |
-| `TOPICS` | `yes` | Special subjects (a script, a service, a project) get their own file `~/.claude/topics/<topic>.md` (first line `# <title>`), so `CLAUDE.md` stays short. At start the hook lists them and Claude offers to load one. |
+| `TOPICS` | `yes` | Special subjects (a script, a service, a project) get a wiki page, not a local file, so `CLAUDE.md` stays short. The hook pulls the clone in `TOPICS_WIKI` (default `~/wiki`, set it in `service.env`) and lists the lines of the `## Index` section of its `Topics.md` (`- name \| title \| link`). Claude offers to load one and reads the page only when needed. |
 | `MACHINE_INFO` | `yes` | Prints OS, cores and free disk space. |
 | `TELL_USER` | `yes` | Claude says once, in its first reply, which features are on and how to opt out. |
 

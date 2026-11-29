@@ -6,14 +6,14 @@
 
 # === SETTINGS ===
 HANDOVER=yes       # keep handover notes in ~/.claude/CLAUDE.md, so another session can take over at any time
-TOPICS=yes         # special topics live in ~/.claude/topics/*.md; Claude offers to load one at start
+TOPICS=yes         # topics are wiki pages; the index is the page Topics.md in the clone TOPICS_WIKI (pulled at start)
 MACHINE_INFO=yes   # print OS, cores and free disk space
 TELL_USER=yes      # Claude tells the user once per session what is on and how to opt out
 # ================
 
 [ -f "$HOME/.claude/service.env" ] && . "$HOME/.claude/service.env"
 CLAUDE_MD="$HOME/.claude/CLAUDE.md"
-TOPICS_DIR="$HOME/.claude/topics"
+TOPICS_WIKI="${TOPICS_WIKI:-$HOME/wiki}"   # local clone of the wiki that holds Topics.md (set in service.env)
 on=""
 
 if [ "$MACHINE_INFO" = "yes" ]; then
@@ -29,14 +29,16 @@ fi
 
 if [ "$TOPICS" = "yes" ]; then
     on="$on, topics"
-    echo "Topics: keep CLAUDE.md short. Details about one special subject (a script, a service, a project) go into $TOPICS_DIR/<topic>.md, first line '# <title>'. Only load a topic file when it is needed or the user picks it."
-    if ls "$TOPICS_DIR"/*.md >/dev/null 2>&1; then
-        echo "Available topics (offer the user to load one at the start of the session):"
-        for f in "$TOPICS_DIR"/*.md; do
-            echo "- $(basename "$f" .md): $(head -n 1 "$f" | sed 's/^# *//')"
-        done
+    echo "Topics: kept in wiki pages, not in local files. A special subject (a script, a service, a project) gets a wiki page, listed on the Topics page. Keep CLAUDE.md short. Only read a page when it is needed or the user picks it."
+    if [ -d "$TOPICS_WIKI/.git" ]; then
+        timeout 20 git -C "$TOPICS_WIKI" pull -q --ff-only >/dev/null 2>&1 || echo "(topics: wiki pull failed, the index below may be old)"
+    fi
+    if [ -f "$TOPICS_WIKI/Topics.md" ]; then
+        echo "Available topics (offer the user to load one at the start of the session; full index: $TOPICS_WIKI/Topics.md):"
+        # index lines in the '## Index' section look like: - name | title | link
+        awk -F'|' '/^## Archive/{exit} /^## Index/{f=1; next} f && /^- /{n=$1; t=$2; gsub(/^- +| +$/, "", n); gsub(/^ +| +$/, "", t); print "- " n ": " t}' "$TOPICS_WIKI/Topics.md"
     else
-        echo "No topic files yet."
+        echo "No topics index yet ($TOPICS_WIKI/Topics.md missing: clone the wiki that holds Topics.md there)."
     fi
 fi
 
