@@ -112,6 +112,9 @@ def main():
             continue
         path = issue_path(subj.get("url") or "")
         if not path: continue
+        # PRs are read through the issues API: the pulls API needs the read:repository scope, which the bot's
+        # token does not have (HTTP 403 for every PR, so mentions and assignments on PRs never arrived).
+        if subj.get("type") == "Pull": path = path.replace("/pulls/", "/issues/")
         try:
             it = api("GET", path)
             comments = api("GET", path + "/comments?limit=50") or []
