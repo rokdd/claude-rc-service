@@ -183,7 +183,7 @@ How it works: the watchdog runs `examples/forge-watch` (from the repo copy, so i
 
 Set up (per machine, once):
 
-1. Create a forge user for the bot (or use the existing one) and an access token for it with the scopes `read:notification`, `write:notification` and `write:issue` (the session answers with the same token). Save it in a file with `chmod 600`.
+1. Create a forge user for the bot (or use the existing one) and an access token for it with the scopes `read:notification`, `write:notification` and `write:issue` (pull requests are read through the issues API, so `read:repository` is not needed; the session answers with the same token). Save it in a file with `chmod 600`.
 2. In `~/.claude/service.env`: `FORGE_URL="https://git.example.com"`, `FORGE_TOKEN_FILE="/path/to/token"`, `FORGE_USER="the-bot"`, optionally `FORGE_ALLOWED_AUTHORS="alice bob"`, and `INBOX_WATCH="yes"`. No restart, the watchdog reads it every minute (needs this version of the watchdog: run the installer once).
 3. Test without delivering: `FORGE_URL=... FORGE_TOKEN_FILE=... python3 -I ~/.claude-service-repo/examples/forge-watch --dry-run`.
 
