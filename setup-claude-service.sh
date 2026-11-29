@@ -439,6 +439,8 @@ PY
                 # The machine stays listed either way. With CLAUDE_DEBUG=yes the run log is kept in rc-debug.log.
                 RUNLOG="$TARGET_DIR/logs/rc-run.log"
                 CONT="--continue"
+                # RESUME_LAST=no: never reattach the last session, start a new one (the old one stays in claude.ai/code)
+                [ "${RESUME_LAST:-yes}" = "yes" ] || CONT=""
                 if [ -f "$RUNLOG" ]; then
                     if [ "$SKIP_ARCHIVED" = "yes" ] && grep -q '"reason":"archived","subtype":"end_session"' "$RUNLOG"; then
                         echo "[$(date)] The last session was archived in claude.ai/code: starting without --continue"

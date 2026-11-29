@@ -85,6 +85,7 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `FORGE_POLL_SECONDS` | `120` | Seconds between polls. |
 | `CLAUDE_TOKEN_FILE` | empty | Deprecated, ignored (setup-token tokens do not work for Remote Control, see below). |
 | `SKIP_ARCHIVED` | `yes` | `server` mode: if you archived the session in claude.ai/code, Claude exits; the watchdog then starts it again **without** `--continue`, so the archived session is not reattached (and thereby un-archived). The machine stays listed with no session open. Detected from the run's own debug log `~/.claude/logs/rc-run.log` (emptied at every start; with `CLAUDE_DEBUG=yes` it is appended to `rc-debug.log`). `no` = always `--continue`. |
+| `RESUME_LAST` | `yes` | `server` mode: `yes` (default) lets `claude remote-control --continue` reattach to the last session when the service starts, if it is from the last ~4 hours. `no` starts a new session on every start; the old one stays in claude.ai/code, where you can open it. Applies when the service next starts. |
 
 ### Modes
 
@@ -97,7 +98,7 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 2. Every minute the watchdog checks that `api.anthropic.com` is reachable. Without a connection it waits and retries; nothing is restarted.
 3. If the tmux session `claude-service` is gone (Claude crashed, was closed or the machine rebooted), it pre-answers the startup questions (only what is not yet set) and starts the session again there:
    - `session` mode: `claude --continue --remote-control` resumes the last conversation of `WORK_DIR`, however old. Only if there is none does it start a new one.
-   - `server` mode: `claude remote-control --continue` reattaches to the last session if it is from the last ~4 hours; otherwise the machine comes back as a computer in claude.ai/code with no session open, and you start or pick one there. Exception: if the last run ended because you archived its session, it starts without `--continue`, so the session stays archived (`SKIP_ARCHIVED`).
+   - `server` mode: `claude remote-control --continue` reattaches to the last session if it is from the last ~4 hours (not if `RESUME_LAST=no`); otherwise the machine comes back as a computer in claude.ai/code with no session open, and you start or pick one there. Exception: if the last run ended because you archived its session, it starts without `--continue`, so the session stays archived (`SKIP_ARCHIVED`).
 4. Remote Control itself reconnects after short network drops while Claude keeps running, so the session stays the same.
 
 ### Machine not listed in claude.ai/code
