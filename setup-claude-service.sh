@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.21.2"
+SCRIPT_VERSION="2.22.0"
 # Repo with shared hooks/tasks: the only place that names it. Change this line when the repo moves (e.g. to GitHub).
 # Private repo: use an SSH URL with a deploy key, or a URL with a read-only token. Empty = no syncing.
 GIT_REPO_URL="${GIT_REPO_URL-https://github.com/rokdd/claude-rc-service.git}"
@@ -144,6 +144,7 @@ add_setting CLAUDE_TOKEN_FILE "# File (chmod 600) with a long-lived token from '
 # 5. Watchdog script (written to a temp file and moved into place: a running copy keeps its old content)
 add_setting LOGIN_NOTIFY_CMD "# Sign-in without a browser (claude-service login): command run with the sign-in link in \$CLAUDE_LOGIN_MESSAGE, e.g. a push to ntfy. Empty = print only" ""
 add_setting LOGIN_CODE_FILE "# Sign-in code queue (claude-service login-code -): a file another program writes the code to; the watchdog pastes it into the waiting login and deletes the file. Empty = off" ""
+add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" ""
 cat > "$HOME/.local/bin/claude-bootstrap.sh.new" <<'EOF'
 #!/bin/bash
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
@@ -330,10 +331,38 @@ CLAUDE=$(command -v claude)
 TMUX=$(command -v tmux)
 echo "[$(date)] Watchdog started"
 
+# Shared auto-memory: Claude Code keeps memory per working directory (~/.claude/projects/<dir>/memory), so the
+# same machine can end up with several memory folders. With SHARED_MEMORY_DIR set, each memory folder that is
+# empty or missing becomes a link to that one folder. A memory folder with files is never touched; it is reported once.
+share_memory() {   # $1 = projects root (default ~/.claude/projects)
+    local root="${1:-$TARGET_DIR/projects}" shared="$SHARED_MEMORY_DIR" k m real
+    [ -n "$shared" ] || return 0
+    mkdir -p "$shared" 2>/dev/null || return 0
+    real=$(readlink -f "$shared" 2>/dev/null)
+    for k in "$root"/*/; do
+        [ -d "$k" ] || continue
+        m="${k%/}/memory"
+        [ "$(readlink -f "$m" 2>/dev/null)" = "$real" ] && continue
+        if [ -L "$m" ]; then
+            case " $SHARED_MEM_REPORTED " in *" $m "*) ;; *) echo "[$(date)] memory: $m links elsewhere ($(readlink "$m")), left as it is"; SHARED_MEM_REPORTED="$SHARED_MEM_REPORTED $m" ;; esac
+        elif [ -d "$m" ]; then
+            if [ -z "$(ls -A "$m")" ] && rmdir "$m" && ln -s "$shared" "$m"; then
+                echo "[$(date)] memory: linked $m -> $shared"
+            elif [ -d "$m" ] && [ -n "$(ls -A "$m")" ]; then
+                case " $SHARED_MEM_REPORTED " in *" $m "*) ;; *) echo "[$(date)] memory: $m has files, not linked (merge by hand)"; SHARED_MEM_REPORTED="$SHARED_MEM_REPORTED $m" ;; esac
+            fi
+        elif [ ! -e "$m" ]; then
+            ln -s "$shared" "$m" && echo "[$(date)] memory: linked $m -> $shared"
+        fi
+    done
+}
+SHARED_MEM_REPORTED=""
+
 while true; do
     # Defaults, then the config file
-    CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; SKIP_ARCHIVED=yes; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120
+    CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; SKIP_ARCHIVED=yes; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120; SHARED_MEMORY_DIR=""
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+    share_memory
 
     # Keep the log small
     [ "$({ wc -c < "$LOG"; } 2>/dev/null || echo 0)" -gt 1000000 ] && tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
