@@ -1,23 +1,26 @@
-# Claude Code background service
+# Claude Code & Antigravity CLI background service
 
-Runs Claude Code as an always-on service on macOS (LaunchAgent) and Linux (systemd user unit), with Remote Control, in a tmux session called `claude-service`.
+Runs **Claude Code** (`claude`), **Antigravity CLI** (`agy`), or **both in parallel** as an always-on service on macOS (LaunchAgent) and Linux (systemd user unit), with Remote Control.
 
 ## Features
 
-- **Two modes:** `server` lists the machine as a computer in claude.ai/code. `session` keeps one interactive conversation that always continues.
-- **Reconnect and resume:** after a crash, reboot or network loss the watchdog starts the session again and continues the last conversation (see [Reconnect and resume](#reconnect-and-resume)).
-- **Watchdog:** checks the session every minute and restarts it if it died. Needs a connection to `api.anthropic.com`.
+- **Claude, Antigravity, or both in parallel:** choose via installer flags (`--claude`, `--agy`, or `--claude --agy` together) or `USE_CLAUDE` / `USE_ANTIGRAVITY` in `~/.claude/service.env`. Both backends share the same watchdog, inbox, Forgejo watch, and session hooks without interfering with each other.
+- **Two modes (per backend):**
+  - `server`: Claude runs `claude remote-control` (machine in `claude.ai/code`); Antigravity runs its native headless daemon `agy remote-control start --name <name>` (machine in `antigravity.google.com`).
+  - `session`: one persistent interactive Remote Control session in tmux (`claude-service` and/or `agy-service`) that continues the last conversation in `WORK_DIR`.
+- **Reconnect and resume:** after a crash, reboot or network loss the watchdog starts the session/daemon again and continues the last conversation (see [Reconnect and resume](#reconnect-and-resume)).
+- **Watchdog:** checks each enabled backend every minute and restarts it if it died. Independent connectivity checks (`api.anthropic.com` for Claude; `daily-cloudcode-pa.googleapis.com` / `antigravity.google` for Antigravity).
 - **Config file:** `~/.claude/service.env`, re-read every minute, no re-install needed.
-- **Session hook:** every session start prints host information into Claude's context, plus your own lines (see below).
-- **One-shot prompt:** put text in `~/.claude/on_start.txt` and the running session receives it once.
+- **Session hook:** every session start prints host information, inbox summary, and your `session_hook.user.sh` into both Claude (`~/.claude/settings.json`) and Antigravity (`~/.gemini/config/hooks.json` via `session_hook.agy.sh`).
+- **One-shot prompt:** put text in `~/.claude/on_start.txt` (sent to active interactive session(s)) or `~/.claude/on_start.agy.txt` (Antigravity only) and it is delivered once.
 - **Repo sync:** optional read-only copy of a Git repo, pulled hourly. Nothing from it is executed.
 - **Keep awake:** optional, blocks idle sleep while the session runs.
-- **Model:** sessions run on `haiku` by default (`CLAUDE_MODEL` in `service.env`; server mode passes it as a settings file, session mode as `--model`). Set `CLAUDE_MODEL=` (empty) for Claude Code's default model, or `sonnet`/`opus`.
-- **No permission questions:** sessions run with `--permission-mode bypassPermissions` by default, so Claude never stops to ask before a command or file change. Only use this on machines where Claude may do anything the user can. Set `CLAUDE_PERMISSION_MODE=` (empty) to get the questions back.
-- **No startup questions:** before the session starts, the watchdog pre-answers Claude's one-time questions in `~/.claude.json` (onboarding, Remote Control intro, "Do you trust the files in this folder?" for `WORK_DIR`, CLAUDE.md external includes, and the bypassPermissions warning when that mode is set: `bypassPermissionsModeAccepted` in `~/.claude.json` and `skipDangerousModePermissionPrompt` in `~/.claude/settings.json`, which Claude Code 2.1 reads), so a start with nobody attached never hangs. Installing means you trust `WORK_DIR`.
-- **Inbox:** optional, other machines drop files into `~/inbox` over a write-only SSH key and the watchdog tells Claude about them (see [Inbox](#inbox-let-other-machines-drop-files)).
+- **Model:** Claude runs on `haiku` by default (`CLAUDE_MODEL`); Antigravity uses its default or any model ID from `agy models` (`AGY_MODEL`, plus optional `AGY_EFFORT`).
+- **No permission questions:** sessions run with bypass/always-proceed permissions by default (`CLAUDE_PERMISSION_MODE`, `AGY_PERMISSION_MODE`), so neither agent hangs on prompts. Set empty to get normal prompts back.
+- **No startup questions:** before starting, the watchdog pre-answers Claude's one-time dialogs in `~/.claude.json` / `~/.claude/settings.json` and adds `WORK_DIR` to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`. Installing means you trust `WORK_DIR`.
+- **Inbox:** optional, other machines drop files into `~/inbox` over a write-only SSH key and the watchdog opens an inbox session on Claude, Antigravity (`agy --remote-control -i`), or both (`INBOX_BACKEND=auto|claude|antigravity|both`).
 - **Forge mentions and assignments:** optional, a bot account that is assigned or mentioned on Forgejo/Gitea gets an inbox session for it (see [Forge mentions and assignments](#forge-mentions-and-assignments)).
-- **Safe re-runs:** `settings.json` is merged, `service.env` and `session_hook.user.sh` are never overwritten, and an older `claude-rc.service` is disabled.
+- **Safe re-runs:** `settings.json`, `~/.gemini/antigravity-cli/settings.json`, and `~/.gemini/config/hooks.json` are merged, `service.env` and `session_hook.user.sh` are never overwritten, and an older `claude-rc.service` is disabled.
 
 ## Install
 
@@ -27,13 +30,25 @@ One command, straight from GitHub (copy and paste):
 curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | bash
 ```
 
+Run with **Claude Code**, **Antigravity CLI (`agy`)**, or **both in parallel**:
+
+```bash
+# From a clone of the repo:
+./setup-claude-service.sh --claude        # Claude Code only (default)
+./setup-claude-service.sh --agy           # Antigravity CLI (agy) only
+./setup-claude-service.sh --claude --agy  # Claude Code and Antigravity CLI in parallel
+
+# Or via curl + bash -s:
+curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | bash -s -- --claude --agy
+```
+
 With your own first-install values (written to `service.env` once), put them before `bash`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | CLAUDE_MODE=server WORK_DIR=/opt/cicd CLAUDE_NAME=beat bash
+curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | CLAUDE_MODE=server WORK_DIR=/opt/cicd CLAUDE_NAME=beat USE_ANTIGRAVITY=yes bash
 ```
 
-Afterwards open a new terminal (the installer adds `~/.local/bin` to `~/.zshrc`/`~/.bashrc`), sign in once with `claude`, and manage the service with `claude-service status|update|restart` (see Commands below).
+Afterwards open a new terminal (the installer adds `~/.local/bin` to `~/.zshrc`/`~/.bashrc`), sign in once with `claude` and/or `agy`, and manage the service with `claude-service` (or `agy-service`) `status|backend|update|restart` (see Commands below).
 
 From a clone of the repo:
 
@@ -64,8 +79,19 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `USE_CLAUDE` | `yes` | Run Claude Code (`yes`/`no`, since 2.23.0). Can run in parallel with `USE_ANTIGRAVITY="yes"`. Also set via `--claude`. |
+| `USE_ANTIGRAVITY` | `no` | Run Antigravity CLI (`agy`) (`yes`/`no`, since 2.23.0). Can run in parallel with `USE_CLAUDE="yes"`. Also set via `--agy`. |
 | `CLAUDE_MODE` | `server` | `server` or `session`, see below. Changing it restarts the session. |
 | `CLAUDE_NAME` | hostname | Name shown in claude.ai/code (server mode). |
+| `AGY_MODE` | empty (inherits `CLAUDE_MODE`) | Antigravity mode (since 2.23.0): `server` keeps the native headless daemon (`agy remote-control start --name <name>`) running; `session` keeps an interactive `agy --continue --remote-control` tmux session (`agy-service`). |
+| `AGY_NAME` | empty (inherits `CLAUDE_NAME`) | Machine name shown in `antigravity.google.com` for Antigravity `server` mode. |
+| `AGY_PERMISSION_MODE` | `bypassPermissions` | Antigravity permissions (since 2.23.0): `bypassPermissions` / `always-proceed` passes `--dangerously-skip-permissions` to tmux sessions and sets `toolPermission=always-proceed`, `allowNonWorkspaceAccess=true`, `artifactReviewPolicy=always-proceed` in `~/.gemini/antigravity-cli/settings.json`; other values: `auto`, `accept-edits`, `plan`, `default`, or empty. |
+| `AGY_MODEL` | empty | Antigravity model ID from `agy models` (e.g. `gemini-4-neon-high`, `gemini-4-carbon-medium`). Empty = Antigravity CLI's default model. |
+| `AGY_EFFORT` | empty | Optional Antigravity reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). |
+| `AGY_SANDBOX` | `no` | `yes` passes `--sandbox` to Antigravity tmux sessions. |
+| `AGY_DEBUG` | `no` | `yes` writes Antigravity tmux session logs to `~/.claude/logs/agy-debug.log` (rotated >20 MB). |
+| `SHARED_AI_DIRS` | `yes` | Keeps Claude Code and Antigravity CLI pointed at the same folders and `.md` files (since 2.23.0): symlinks `~/.gemini/GEMINI.md` <-> `~/.claude/CLAUDE.md` (instructions & Handover), every other `~/.claude/*.md` <-> `~/.gemini/*.md` (e.g. `bot-instructions.md`, custom notes), `~/.gemini/config/rules` -> `~/.claude/rules`, `~/.gemini/config/skills` -> `~/.claude/skills`, `~/.gemini/config/agents` -> `~/.claude/agents`, `~/.gemini/topics` -> `~/.claude/topics`, `~/.gemini/config/memory` -> `SHARED_MEMORY_DIR` (when set), and `WORK_DIR/CLAUDE.md` <-> `WORK_DIR/GEMINI.md` (outside git repos; inside git repos `session_hook.agy.sh` points Antigravity at `WORK_DIR/CLAUDE.md` without dirtying git). Non-empty existing folders are never overwritten (`rules`/`skills`/`agents` fall back to Antigravity discovery manifests). Both backends also run in the same `WORK_DIR` (including a systemd `WorkingDirectory` drop-in for `antigravity-cli-daemon.service` on Linux). |
+| `INBOX_BACKEND` | `auto` | Which backend handles inbox deliveries (since 2.23.0): `auto` (Claude if enabled, else Antigravity), `claude`, `antigravity` (or `agy`), or `both` (delivers to both in parallel). |
 | `WORK_DIR` | `$HOME` | Directory the session runs in. |
 | `KEEP_AWAKE` | `yes` on macOS, `no` on Linux | `yes` blocks idle sleep (`caffeinate -is` on macOS, `systemd-inhibit` on Linux). Applies when the session next starts. |
 | `GIT_REPO_URL` | the repo's URL | Read-only copy in `~/.claude-service-repo`, pulled hourly (fast-forward only). Empty = off. Changing it moves the existing copy to the new URL at the next sync (needs the same history, e.g. a mirror). The default repo is public, so no login is needed; a private repo needs an SSH URL with a deploy key. |
@@ -90,8 +116,12 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 
 ### Modes
 
-- **`server`** (default): runs `claude remote-control --name <name> --continue`, falling back to a plain `claude remote-control`. The machine is listed as a computer in claude.ai/code and sessions are opened from there. `--continue` only reattaches to a session from the last ~4 hours.
-- **`session`**: runs `claude --continue --remote-control`, falling back to `claude --remote-control`. One interactive session that always continues the last conversation in `WORK_DIR`, even an old or archived one. It is listed as a session, not as a computer.
+- **`server`** (default):
+  - **Claude:** runs `claude remote-control --name <name> --continue`, falling back to a plain `claude remote-control`. The machine is listed as a computer in `claude.ai/code` and sessions are opened from there. `--continue` only reattaches to a session from the last ~4 hours.
+  - **Antigravity:** runs `agy remote-control start --name <name>` (native headless daemon `antigravity-cli-daemon.service` on Linux / LaunchAgent on macOS). The machine appears in `antigravity.google.com`. Inbox deliveries open new remote-controllable tmux windows (`agy-inbox-*` in `agy-service`) running `agy --remote-control -i "<prompt>"` and are reaped automatically once marked done or idle.
+- **`session`**:
+  - **Claude:** runs `claude --continue --remote-control` in tmux session `claude-service`.
+  - **Antigravity:** runs `agy --continue --remote-control` in tmux session `agy-service`. One interactive session that continues the last conversation in `WORK_DIR`.
 
 ### Reconnect and resume
 
@@ -225,39 +255,54 @@ By default every incoming file opens a new inbox session. For a question that a 
 4. **Watchdog**: an answer to an open ticket does not open a new session; it is recorded in `~/.claude/state/inbox-tickets` (asked, answered, picked, orphan) and the waiting `wait` returns. Fallbacks: unknown or expired ticket, a second answer, or an answer nobody picked up for 10 minutes (asking session gone) open a normal inbox session.
 5. A session with an open ticket is not archived by the idle timer for `INBOX_ASK_HOURS` (default 48).
 
-## Commands: `claude-service`
+## Commands: `claude-service` (and `agy-service`)
 
-`claude-service status` (service, tmux session, mode, installed vs repo version, login type, last log lines; exit code 1 when not running), `claude-service update` (pulls the repo and runs the installer without restarting, `--restart` also restarts and ends the running session), `name [new]` (shows or sets `CLAUDE_NAME`, the machine name in claude.ai/code; applies after `restart`), `inbox [list|all|summary|done ...]` (inbox delivery ledger), `restart`, `logs [lines]`, `attach`, `version`.
+Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` together) — or invoke via the `agy-service` symlink (which defaults to `--agy`):
+
+- `claude-service status` (service, enabled backends, tmux/daemon state, modes, installed vs repo version, auth status, last log lines; exit code 1 when not running)
+- `claude-service backend [--claude] [--agy]` (shows or switches `USE_CLAUDE` / `USE_ANTIGRAVITY` in `service.env`)
+- `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
+- `claude-service [--claude] [--agy] update [--restart]` (pulls the repo and runs the installer without restarting unless `--restart` is given)
+- `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
+- `claude-service inbox [list|all|summary|done|ticket|ask|wait|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger & hub admin)
+- `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)
+- `claude-service [--agy] logs [lines]` (tails `daemon.log`, or Antigravity daemon/debug logs with `--agy` / `agy-service logs`)
+- `claude-service attach [claude|agy]` (attaches to `claude-service` or `agy-service` tmux session)
+- `claude-service [--claude] [--agy] version`
 
 ## Sign-in without a browser here: `claude-service login`
 
 When the login has run out (the Remote Control session stops with "not signed in"), the sign-in can be done from anywhere with a browser:
 
-1. `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. The link is also sent with `LOGIN_NOTIFY_CMD`, which runs with the text in `$CLAUDE_LOGIN_MESSAGE` (empty = print only).
+1. **Claude:** `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. **Antigravity:** `claude-service --agy login` (or `agy-service login`) starts `agy` with Remote SSH OAuth in `agy-login` and prints the Google sign-in link. The link is also sent with `LOGIN_NOTIFY_CMD`, which runs with the text in `$CLAUDE_LOGIN_MESSAGE` (empty = print only).
 2. Open the link, sign in, and copy the code the page shows.
-3. Send the code back, either on the machine with `claude-service login-code <code>` (use `-` to read it from stdin) or through the queue: write it to `LOGIN_CODE_FILE`; the watchdog pastes it within a minute and deletes the file. On beat, ntfy-hub writes the queue file for `/login <code>`.
+3. Send the code back, either on the machine with `claude-service [--agy] login-code <code>` (use `-` to read it from stdin) or through the queue: write it to `LOGIN_CODE_FILE`; the watchdog pastes it into whichever login session (`claude-login` or `agy-login`) is waiting and deletes the file. On beat, ntfy-hub writes the queue file for `/login <code>`.
 
-`claude-service login-status` shows whether the login waits for a code, finished (and signed in), or is not running; `claude-service login-stop` ends it. `login-code` is refused unless the login waits for a code, and the code is never printed or put into a notification. The link is safe to share. The code is single-use and expires quickly; any channel that carries it (ntfy, a chat) sees it, so only use one you trust.
+`claude-service [--agy] login-status` shows whether the login waits for a code, finished (and signed in), or is not running; `claude-service [--agy] login-stop` ends it. `login-code` is refused unless the login waits for a code, and the code is never printed or put into a notification. The link is safe to share. The code is single-use and expires quickly; any channel that carries it (ntfy, a chat) sees it, so only use one you trust.
 
-Settings in `~/.claude/service.env` (added with empty defaults by the installer): `LOGIN_NOTIFY_CMD`, `LOGIN_CODE_FILE`. Example for beat: `LOGIN_NOTIFY_CMD='/usr/bin/python3 -I /opt/ntfy-hub/hub.py notify --topic infra --title "beat · Claude login" --priority 5 --tags key --message "$CLAUDE_LOGIN_MESSAGE"'` and `LOGIN_CODE_FILE=/srv/data/ntfy-hub/login-code`.
+Settings in `~/.claude/service.env` (added with defaults by the installer): `LOGIN_NOTIFY_CMD`, `LOGIN_CODE_FILE`, `LOGIN_CODE_HINT` (optional reply hint included in notifications, e.g. `Reply on ntfy with: /ubiter-login <code>`), `AUTO_LOGIN_NOTIFY` (default `yes`: when Claude or Antigravity is not signed in and `LOGIN_NOTIFY_CMD` is set, the watchdog automatically starts headless login and pushes the OAuth link), and `LOGIN_RETRY_MINUTES` (default `60`: cooldown between automatic notifications per backend). Once `login-code` completes sign-in, it automatically starts Remote Control (`agy remote-control start` / `claude.service`) and sends a confirmation notification. Example for beat: `LOGIN_NOTIFY_CMD='/usr/bin/python3 -I /opt/ntfy-hub/hub.py notify --topic infra --title "beat · Claude login" --priority 5 --tags key --message "$CLAUDE_LOGIN_MESSAGE"'` and `LOGIN_CODE_FILE=/srv/data/ntfy-hub/login-code`.
 
 ## Re-running the installer
 
-Safe at any time: `service.env` is kept (new settings are appended with their default), the watchdog is replaced atomically and `claude.service` is restarted, which ends the running tmux session (it is continued by `--continue`, see above). Run it from inside the session with `NO_RESTART=yes bash setup-claude-service.sh`; the new watchdog then runs from the next restart.
+Safe at any time: `service.env` is kept (new settings are appended with their default; passing `--claude` and/or `--agy` updates `USE_CLAUDE` and `USE_ANTIGRAVITY` in `service.env`), the watchdog is replaced atomically and `claude.service` is restarted, which ends the running tmux session (it is continued by `--continue`, see above). Run it from inside the session with `NO_RESTART=yes bash setup-claude-service.sh` (or `--no-restart`); the new watchdog then runs from the next restart.
 
 ## What the installer writes
 
-- `~/.local/bin/claude-bootstrap.sh`: the watchdog.
-- `~/.local/bin/claude-service`: the command line helper above; `~/.claude/state/installed-version`: its version stamp.
+- `~/.local/bin/claude-bootstrap.sh`: the watchdog (manages Claude Code and/or Antigravity CLI in parallel).
+- `~/.local/bin/claude-service` and symlink `~/.local/bin/agy-service`: the command line helper above; `~/.claude/state/installed-version`: its version stamp.
 - `~/.claude/service.env`: the config above.
-- `~/.claude/settings.json`: merged, not replaced. Adds basic allow rules (including the claude-code-remote tools send_message, list_events, get_session, list_sessions, so sessions on different machines can message each other) and the hook.
-- `~/.claude.json`: the watchdog sets only the startup-question flags: `hasCompletedOnboarding`, `remoteDialogSeen`, `bypassPermissionsModeAccepted` (bypassPermissions mode only), and for `WORK_DIR` (also after you change it) `hasTrustDialogAccepted` and the CLAUDE.md includes flags. Nothing else. Signing in (`claude` once) is still manual.
+- `~/.claude/session_hook.default.sh` & `~/.claude/session_hook.agy.sh`: default session hook and its Antigravity JSON wrapper (`injectSteps` -> `systemMessage`).
+- `~/.claude/settings.json`: merged, not replaced (when Claude is enabled). Adds basic allow rules (including the claude-code-remote tools send_message, list_events, get_session, list_sessions, so sessions on different machines can message each other) and the hook.
+- `~/.gemini/config/hooks.json`: merged, not replaced (when Antigravity is enabled). Registers the `claude-rc-service` `SessionStart` hook pointing to `~/.claude/session_hook.agy.sh`.
+- `~/.gemini/antigravity-cli/settings.json`: merged, not replaced (when Antigravity is enabled). Adds `WORK_DIR` to `trustedWorkspaces` and sets permission preset according to `AGY_PERMISSION_MODE`.
+- Shared symlinks (when `SHARED_AI_DIRS=yes` and Antigravity is enabled): `~/.gemini/GEMINI.md` <-> `~/.claude/CLAUDE.md`, all `~/.claude/*.md` <-> `~/.gemini/*.md`, `~/.gemini/config/rules` -> `~/.claude/rules`, `~/.gemini/config/skills` -> `~/.claude/skills`, `~/.gemini/config/agents` -> `~/.claude/agents`, `~/.gemini/topics` -> `~/.claude/topics`, `~/.gemini/config/memory` -> `SHARED_MEMORY_DIR`, and `WORK_DIR/GEMINI.md` <-> `WORK_DIR/CLAUDE.md` (outside git repos). Non-empty existing directories are preserved and linked via Antigravity manifests (`rules.json` / `skills.json` / `agents.json`).
+- `~/.claude.json`: the watchdog sets only the startup-question flags: `hasCompletedOnboarding`, `remoteDialogSeen`, `bypassPermissionsModeAccepted` (bypassPermissions mode only), and for `WORK_DIR` (also after you change it) `hasTrustDialogAccepted` and the CLAUDE.md includes flags. Nothing else. Signing in (`claude` / `agy` once) is still manual.
 - `~/.claude/inbox-relay.conf`, `~/.claude/inbox-routes`: relay targets (watchdog) and allowed sender/target pairs (forced command).
 - `~/.claude/rc-settings.json`: written by the watchdog in server mode when `CLAUDE_MODEL` is set (`{"model": "..."}`).
 - `~/.claude/state/inbox-seen`: written by the watchdog when `INBOX_WATCH=yes`.
-- `~/.claude/on_start.txt`: if present, its text is sent once to the session, then renamed to `.processed`.
-- Linux: `~/.config/systemd/user/claude.service`, plus linger via sudo (only if not already on).
-- macOS: `~/Library/LaunchAgents/com.anthropic.claude.plist`.
+- `~/.claude/on_start.txt` / `~/.claude/on_start.agy.txt`: if present, sent once to active interactive session(s), then renamed to `.processed`.
+- Linux: `~/.config/systemd/user/claude.service`, plus linger via sudo (only if not already on); Antigravity `server` mode also uses `agy`'s native `antigravity-cli-daemon.service` with a `workdir.conf` drop-in so it shares `WORK_DIR`.
+- macOS: `~/Library/LaunchAgents/com.anthropic.claude.plist`; Antigravity `server` mode also uses `agy`'s native LaunchAgent.
 
 ## License and mirror
 
