@@ -1178,7 +1178,7 @@ Commands handled on the topic (case-insensitive, addressed to <name>):
   /login-status [<name>]                    Show status (all machines if <name> omitted)
   /<name>-login-stop [claude|agy]           Stop a waiting headless login session
   /login-stop <name> [claude|agy]           Alias for /<name>-login-stop
-  /login-help [<name>]                      Print compact command summary
+  /help [<name>] | /login-help [<name>]     Print compact command summary
 
 Usage:
   claude-ntfy-login.py                      Run streaming listener (supervised by watchdog)
@@ -1321,7 +1321,7 @@ def parse_command(text, name):
     if cmd == "/login-stop" and rest and rest[0].lower() == name:
         return ("stop", rest[1:])
 
-    if cmd == "/login-help" and (not rest or rest[0].lower() == name):
+    if cmd in ("/help", "/login-help") and (not rest or rest[0].lower() == name):
         return ("help", [])
 
     return None

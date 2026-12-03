@@ -295,7 +295,7 @@ Set `NTFY_URL`, `NTFY_TOPIC`, and `NTFY_TOKEN_FILE` (or split `NTFY_READ_TOKEN_F
 - `/<name>-login [claude|agy] <code>` (or `/login <name> [claude|agy] <code>`): complete sign-in and auto-start Remote Control.
 - `/<name>-login-status` (or `/login-status [<name>]`): show auth and daemon status (plain `/login-status` is answered by every machine on the topic).
 - `/<name>-login-stop [claude|agy]` (or `/login-stop <name> [claude|agy]`): stop a waiting login session.
-- `/login-help [<name>]`: show the login commands for this machine.
+- `/help [<name>]` (or `/login-help [<name>]`): show the login commands for this machine (plain `/help` is answered by every machine on the topic).
 
 Messages tagged `bot` or `hub` are ignored (no feedback loops), the last processed message ID is persisted in `~/.claude/state/ntfy-login.json` (first start begins at `now`, never replaying history), and OAuth codes are redacted in `~/.claude/logs/ntfy-login.log`.
 
