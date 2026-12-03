@@ -208,11 +208,7 @@ except Exception:
 cmd = "/bin/bash " + hook
 h["claude-rc-service"] = {
     "SessionStart": [
-        {
-            "hooks": [
-                {"type": "command", "command": cmd, "timeout": 30}
-            ]
-        }
+        {"type": "command", "command": cmd, "timeout": 30}
     ]
 }
 tmp = path + ".tmp"
@@ -419,7 +415,7 @@ if os.path.exists(hook):
     except Exception:
         h = {}
     cmd = "/bin/bash " + hook
-    want = {"SessionStart": [{"hooks": [{"type": "command", "command": cmd, "timeout": 30}]}]}
+    want = {"SessionStart": [{"type": "command", "command": cmd, "timeout": 30}]}
     if h.get("claude-rc-service") != want:
         h["claude-rc-service"] = want
         tmp = hp + ".tmp"
