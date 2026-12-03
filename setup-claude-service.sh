@@ -1618,6 +1618,14 @@ login_notify() {   # $1 = text for LOGIN_NOTIFY_CMD or built-in ntfy (reads $CLA
         python3 "$NTFY_HELPER" --notify "$1" >/dev/null 2>&1 || echo "login: could not send the notification"
     fi
 }
+agy_link_from_pane() {  # stdin: pane captured with -J; agy breaks the URL with hard newlines, so join the block
+    awk '
+        !on { i = index($0, "https://accounts.google.com/"); if (i == 0) next; on = 1; buf = substr($0, i); next }
+        /After authenticating/ || /─/ || /^[[:space:]]*$/ { exit }
+        { line = $0; gsub(/[[:space:]]/, "", line); buf = buf line }
+        END { if (on && buf ~ /redirect_uri=/ && buf ~ /state=/) print buf }
+    '
+}
 default_login_hint() {   # $1 = claude|agy
     if [ -n "${LOGIN_CODE_HINT:-}" ]; then
         printf '%s' "$LOGIN_CODE_HINT"
@@ -1774,7 +1782,7 @@ case "${1:-status}" in
                     url=""; pressed_enter=0
                     for i in $(seq 1 30); do
                         pane=$(tmux capture-pane -p -J -t "$AGY_LOGIN_SESSION" 2>/dev/null || true)
-                        url=$(printf '%s\n' "$pane" | grep -oE 'https://(accounts\.google\.com|[^ ]*oauth)[^[:space:]]*' | head -1)
+                        url=$(printf '%s\n' "$pane" | agy_link_from_pane)
                         [ -n "$url" ] && break
                         if [ "$pressed_enter" = 0 ] && [ "$i" -ge 3 ] && grep -qiE 'Google OAuth|Sign in|Select.*login|Choose.*sign' <<<"$pane"; then
                             tmux send-keys -t "$AGY_LOGIN_SESSION" Enter

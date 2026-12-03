@@ -281,7 +281,7 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 
 When the login has run out (the Remote Control session stops with "not signed in"), the sign-in can be done from anywhere with a browser:
 
-1. **Claude:** `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. **Antigravity:** `claude-service --agy login` (or `agy-service login`) starts `agy` with Remote SSH OAuth in `agy-login` and prints the Google sign-in link. The link is also sent via `LOGIN_NOTIFY_CMD` (or built-in ntfy when `NTFY_URL` and `NTFY_TOPIC` are set).
+1. **Claude:** `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. **Antigravity:** `claude-service --agy login` (or `agy-service login`) starts `agy` with Remote SSH OAuth in `agy-login` and prints the Google sign-in link. The link is also sent via `LOGIN_NOTIFY_CMD` (or built-in ntfy when `NTFY_URL` and `NTFY_TOPIC` are set). agy prints the link with hard line breaks, so the Antigravity link is read from the pane with those breaks joined, and it is sent only when it contains `redirect_uri` and `state` (no cut-off link).
 2. Open the link, sign in, and copy the code the page shows.
 3. Send the code back, either on the machine with `claude-service [--agy] login-code <code>` (use `-` to read it from stdin), via built-in ntfy (`/<name>-login [claude|agy] <code>`), or through the queue file `LOGIN_CODE_FILE` (the watchdog pastes it into whichever login session is waiting and deletes the file).
 
