@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.22.0"
+SCRIPT_VERSION="2.22.1"
 # Repo with shared hooks/tasks: the only place that names it. Change this line when the repo moves (e.g. to GitHub).
 # Private repo: use an SSH URL with a deploy key, or a URL with a read-only token. Empty = no syncing.
 GIT_REPO_URL="${GIT_REPO_URL-https://github.com/rokdd/claude-rc-service.git}"
@@ -590,8 +590,9 @@ case "${1:-status}" in
         tmux kill-session -t "$LOGIN_SESSION" 2>/dev/null
         tmux new-session -d -s "$LOGIN_SESSION" -x 220 -y 50 "claude auth login --claudeai; echo EXIT=\$?; sleep 1800"
         url=""
+        # -J joins the rows the pane wrapped. Without it a link longer than the pane (220 columns) is cut at the pane edge.
         for _ in $(seq 1 30); do
-            url=$(tmux capture-pane -p -t "$LOGIN_SESSION" 2>/dev/null | grep -o 'https://claude.ai/oauth/authorize[^ ]*' | head -1)
+            url=$(tmux capture-pane -p -J -t "$LOGIN_SESSION" 2>/dev/null | grep -o 'https://claude.ai/oauth/authorize[^ ]*' | head -1)
             [ -n "$url" ] && break; sleep 1
         done
         [ -n "$url" ] || { echo "login: no sign-in link appeared (look with: tmux attach -t $LOGIN_SESSION)"; exit 1; }

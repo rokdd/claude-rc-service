@@ -233,7 +233,7 @@ By default every incoming file opens a new inbox session. For a question that a 
 
 When the login has run out (the Remote Control session stops with "not signed in"), the sign-in can be done from anywhere with a browser:
 
-1. `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. The link is also sent with `LOGIN_NOTIFY_CMD`, which runs with the text in `$CLAUDE_LOGIN_MESSAGE` (empty = print only).
+1. `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. The link is read from the pane with `capture-pane -J` (2.22.1: joined rows; before, a link longer than the 220-column pane was cut, so the sent link was incomplete). The link is also sent with `LOGIN_NOTIFY_CMD`, which runs with the text in `$CLAUDE_LOGIN_MESSAGE` (empty = print only).
 2. Open the link, sign in, and copy the code the page shows.
 3. Send the code back, either on the machine with `claude-service login-code <code>` (use `-` to read it from stdin) or through the queue: write it to `LOGIN_CODE_FILE`; the watchdog pastes it within a minute and deletes the file. On beat, ntfy-hub writes the queue file for `/login <code>`.
 
