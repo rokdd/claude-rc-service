@@ -45,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-
 With your own first-install values (written to `service.env` once), put them before `bash`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | CLAUDE_MODE=server WORK_DIR=/opt/cicd CLAUDE_NAME=beat USE_ANTIGRAVITY=yes bash
+curl -fsSL https://raw.githubusercontent.com/rokdd/claude-rc-service/main/setup-claude-service.sh | CLAUDE_MODE=server WORK_DIR=$HOME/work CLAUDE_NAME=my-machine USE_ANTIGRAVITY=yes bash
 ```
 
 Afterwards open a new terminal (the installer adds `~/.local/bin` to `~/.zshrc`/`~/.bashrc`), sign in once with `claude` and/or `agy`, and manage the service with `claude-service` (or `agy-service`) `status|backend|update|restart` (see Commands below).
@@ -64,8 +64,8 @@ With your own first-install values (written to `service.env` once; to change the
 
 ```bash
 CLAUDE_MODE=server \
-WORK_DIR=/opt/cicd \
-CLAUDE_NAME=beat \
+WORK_DIR=$HOME/work \
+CLAUDE_NAME=my-machine \
 KEEP_AWAKE=no \
 GIT_REPO_URL=https://github.com/rokdd/claude-rc-service.git \
 ./setup-claude-service.sh
@@ -151,7 +151,7 @@ Conversations are stored per directory in `~/.claude/projects/`, so keep `WORK_D
 
 ## Long-lived token: does not work
 
-Tokens from `claude setup-token` are inference-only. With one set as `CLAUDE_CODE_OAUTH_TOKEN`, `claude remote-control` exits about half a second after each start (tested on ubiter, 2026-11-02; the error text blames the network), so the machine drops out of claude.ai/code. `CLAUDE_TOKEN_FILE` (2.8.0) is therefore ignored since 2.10.0: the watchdog logs a line and uses the `/login` session. If you set it on an older install, empty it in `service.env` and restart.
+Tokens from `claude setup-token` are inference-only. With one set as `CLAUDE_CODE_OAUTH_TOKEN`, `claude remote-control` exits about half a second after each start (tested on Linux, 2026-11-02; the error text blames the network), so the machine drops out of claude.ai/code. `CLAUDE_TOKEN_FILE` (2.8.0) is therefore ignored since 2.10.0: the watchdog logs a line and uses the `/login` session. If you set it on an older install, empty it in `service.env` and restart.
 
 The `/login` session runs out after about 30 days (Linux: renew in `tmux attach -t claude-service`, `/login`). Watch for it with a timer that checks `claude auth status`.
 

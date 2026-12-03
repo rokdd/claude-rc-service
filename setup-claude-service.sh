@@ -374,7 +374,7 @@ trap 'stop_ntfy_login; exit 0' TERM INT EXIT
 # CLAUDE_TOKEN_FILE is no longer applied (see below)
 token_prefix() {
     [ -n "$CLAUDE_TOKEN_FILE" ] || return 0
-    # setup-token tokens are inference-only: Remote Control exits right after start with them (seen on ubiter 2026-11-02)
+    # setup-token tokens are inference-only: Remote Control exits right after start with them (seen on Linux 2026-11-02)
     echo "[$(date)] CLAUDE_TOKEN_FILE is ignored: tokens from 'claude setup-token' do not work for Remote Control, using the /login session" >&2
 }
 
@@ -489,7 +489,7 @@ inbox_targets() {
 # Detect optional backend prefix in an inbox filename:
 #   agy.<name> / <sender>-agy.<name>       -> antigravity
 #   claude.<name> / <sender>-claude.<name> -> claude
-# For <sender>-... forms, bare extensions (e.g. beat-fix-claude.md) are ignored so normal names do not false-match.
+# For <sender>-... forms, bare extensions (e.g. laptop-fix-claude.md) are ignored so normal names do not false-match.
 inbox_prefix_backend() {
     local n="$1" rest head
     case "$n" in
