@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.23.0"
+SCRIPT_VERSION="2.24.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -321,11 +321,17 @@ add_setting FORGE_POLL_SECONDS "# Seconds between forge polls" "${FORGE_POLL_SEC
 add_setting CLAUDE_TOKEN_FILE "# File (chmod 600) with a long-lived token from 'claude setup-token', used as CLAUDE_CODE_OAUTH_TOKEN instead of the /login session. Empty = /login" "$CLAUDE_TOKEN_FILE"
 
 # 5. Watchdog script (written to a temp file and moved into place: a running copy keeps its old content)
-add_setting LOGIN_NOTIFY_CMD "# Sign-in without a browser (claude-service login): command run with the sign-in link in \$CLAUDE_LOGIN_MESSAGE, e.g. a push to ntfy. Empty = print only" ""
+add_setting LOGIN_NOTIFY_CMD "# Sign-in without a browser (claude-service login): command run with the sign-in link in \$CLAUDE_LOGIN_MESSAGE, e.g. a push to ntfy. Empty = built-in ntfy (if NTFY_URL+NTFY_TOPIC set) or print only" ""
 add_setting LOGIN_CODE_FILE "# Sign-in code queue (claude-service login-code -): a file another program writes the code to; the watchdog pastes it into the waiting login and deletes the file. Empty = off" ""
-add_setting LOGIN_CODE_HINT "# Optional reply instructions appended to login notifications (e.g. 'Reply on ntfy with: /ubiter-login <code>'). Empty = default CLI hint." ""
-add_setting AUTO_LOGIN_NOTIFY "# Automatically start headless login and send the OAuth link via LOGIN_NOTIFY_CMD when Claude or Antigravity is not signed in (yes/no)." "yes"
+add_setting LOGIN_CODE_HINT "# Optional reply instructions appended to login notifications (e.g. 'Reply on ntfy with: /myhost-login <code>'). Empty = built-in ntfy hint (if NTFY_URL+NTFY_TOPIC set) or CLI hint." ""
+add_setting AUTO_LOGIN_NOTIFY "# Automatically start headless login and send the OAuth link via LOGIN_NOTIFY_CMD or built-in ntfy when Claude or Antigravity is not signed in (yes/no)." "yes"
 add_setting LOGIN_RETRY_MINUTES "# Minimum minutes between automatic sign-in notifications per backend (prevents notification spam while signed out)." "60"
+add_setting NTFY_URL "# Built-in ntfy login (2.24.0): base URL of the ntfy server, e.g. https://ntfy.example.com. With NTFY_TOPIC set, the watchdog listens for /<name>-login commands and sends sign-in links automatically. Empty = off." "${NTFY_URL:-}"
+add_setting NTFY_TOPIC "# ntfy topic for login commands and sign-in notifications (e.g. infra). Empty = off." "${NTFY_TOPIC:-}"
+add_setting NTFY_TOKEN_FILE "# File (chmod 600) with a read+write ntfy Bearer token (used for both subscribe and publish unless overridden below). Empty = unauthenticated." "${NTFY_TOKEN_FILE:-}"
+add_setting NTFY_READ_TOKEN_FILE "# Optional read-only ntfy token file for subscribing (overrides NTFY_TOKEN_FILE on read, for split read/write token setups)." "${NTFY_READ_TOKEN_FILE:-}"
+add_setting NTFY_WRITE_TOKEN_FILE "# Optional write-only ntfy token file for publishing (overrides NTFY_TOKEN_FILE on write, for split read/write token setups)." "${NTFY_WRITE_TOKEN_FILE:-}"
+add_setting NTFY_NAME "# Machine prefix for ntfy login commands (e.g. /<name>-login, /login <name>). Empty = CLAUDE_NAME (or hostname), lowercased." "${NTFY_NAME:-}"
 add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" "${SHARED_MEMORY_DIR:-}"
 cat > "$HOME/.local/bin/claude-bootstrap.sh.new" <<'EOF'
 #!/bin/bash
@@ -342,9 +348,28 @@ last_sync=0
 running_mode=""
 agy_running_mode=""
 agy_running_name=""
+ntfy_pid=""
+ntfy_sig=""
+NTFY_PID_FILE="$TARGET_DIR/state/ntfy-login.pid"
+NTFY_HELPER="$HOME/.local/bin/claude-ntfy-login.py"
 
-mkdir -p "$TARGET_DIR/logs"
+mkdir -p "$TARGET_DIR/logs" "$TARGET_DIR/state"
 exec >> "$TARGET_DIR/logs/daemon.log" 2>&1
+
+stop_ntfy_login() {
+    local pid cmd
+    for pid in "$ntfy_pid" "$(cat "$NTFY_PID_FILE" 2>/dev/null || true)"; do
+        [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        if kill -0 "$pid" 2>/dev/null; then
+            cmd=$(ps -p "$pid" -o command= 2>/dev/null || true)
+            case "$cmd" in *claude-ntfy-login.py*) kill "$pid" 2>/dev/null || true ;; esac
+        fi
+    done
+    ntfy_pid=""
+    ntfy_sig=""
+    rm -f "$NTFY_PID_FILE"
+}
+trap 'stop_ntfy_login; exit 0' TERM INT EXIT
 
 # CLAUDE_TOKEN_FILE is no longer applied (see below)
 token_prefix() {
@@ -718,9 +743,10 @@ inbox_check() {
 last_forge=0
 last_login_notify_claude=0
 last_login_notify_agy=0
-auto_trigger_login() {   # $1 = claude|agy: if LOGIN_NOTIFY_CMD is set and cooldown passed, start headless login and send the link
+auto_trigger_login() {   # $1 = claude|agy: if LOGIN_NOTIFY_CMD or built-in ntfy is set and cooldown passed, start headless login and send the link
     local which="$1" sess now last retry
-    [ "${AUTO_LOGIN_NOTIFY:-yes}" = "yes" ] && [ -n "${LOGIN_NOTIFY_CMD:-}" ] || return 0
+    [ "${AUTO_LOGIN_NOTIFY:-yes}" = "yes" ] || return 0
+    if [ -z "${LOGIN_NOTIFY_CMD:-}" ] && { [ -z "${NTFY_URL:-}" ] || [ -z "${NTFY_TOPIC:-}" ]; }; then return 0; fi
     retry="${LOGIN_RETRY_MINUTES:-60}"; [[ "$retry" =~ ^[0-9]+$ ]] || retry=60
     now=$(date +%s)
     if [ "$which" = "agy" ]; then sess="agy-login"; last="$last_login_notify_agy"; else sess="claude-login"; last="$last_login_notify_claude"; fi
@@ -728,8 +754,27 @@ auto_trigger_login() {   # $1 = claude|agy: if LOGIN_NOTIFY_CMD is set and coold
     if "$TMUX" has-session -t "$sess" 2>/dev/null && [ $(( now - last )) -lt $(( retry * 60 )) ]; then return 0; fi
     [ $(( now - last )) -ge $(( retry * 60 )) ] || return 0
     if [ "$which" = "agy" ]; then last_login_notify_agy="$now"; else last_login_notify_claude="$now"; fi
-    echo "[$(date)] $which not signed in: starting headless login and sending link via LOGIN_NOTIFY_CMD"
+    echo "[$(date)] $which not signed in: starting headless login and sending sign-in link"
     "$HOME/.local/bin/claude-service" "--$which" login 2>&1 | sed "s/^/[$(date +%H:%M:%S)] auto-login($which): /" || true
+}
+ntfy_login_sync() {   # keep the built-in ntfy login listener running whenever NTFY_URL + NTFY_TOPIC are set
+    if [ -n "$NTFY_URL" ] && [ -n "$NTFY_TOPIC" ] && [ -f "$NTFY_HELPER" ] && command -v python3 >/dev/null 2>&1; then
+        local sig="${NTFY_URL}|${NTFY_TOPIC}|${NTFY_TOKEN_FILE}|${NTFY_READ_TOKEN_FILE}|${NTFY_WRITE_TOKEN_FILE}|${NTFY_NAME}|${CLAUDE_NAME}|${USE_CLAUDE}|${USE_ANTIGRAVITY}"
+        if [ -z "$ntfy_pid" ] || ! kill -0 "$ntfy_pid" 2>/dev/null || [ "$sig" != "$ntfy_sig" ]; then
+            stop_ntfy_login
+            NTFY_URL="$NTFY_URL" NTFY_TOPIC="$NTFY_TOPIC" NTFY_TOKEN_FILE="$NTFY_TOKEN_FILE" \
+            NTFY_READ_TOKEN_FILE="$NTFY_READ_TOKEN_FILE" NTFY_WRITE_TOKEN_FILE="$NTFY_WRITE_TOKEN_FILE" \
+            NTFY_NAME="$NTFY_NAME" CLAUDE_NAME="$CLAUDE_NAME" USE_CLAUDE="$USE_CLAUDE" USE_ANTIGRAVITY="$USE_ANTIGRAVITY" \
+                python3 -u "$NTFY_HELPER" >> "$TARGET_DIR/logs/ntfy-login.log" 2>&1 &
+            ntfy_pid=$!
+            ntfy_sig="$sig"
+            printf '%s\n' "$ntfy_pid" > "$NTFY_PID_FILE"
+            echo "[$(date)] ntfy-login listener started (pid $ntfy_pid, topic $NTFY_TOPIC)"
+        fi
+    elif [ -n "$ntfy_pid" ] || [ -f "$NTFY_PID_FILE" ]; then
+        stop_ntfy_login
+        echo "[$(date)] ntfy-login listener stopped (NTFY_URL/NTFY_TOPIC unset)"
+    fi
 }
 login_poll() {   # a sign-in code queued in LOGIN_CODE_FILE: paste it into the waiting login (claude-login or agy-login), then delete the file
     [ -n "$LOGIN_CODE_FILE" ] && [ -s "$LOGIN_CODE_FILE" ] || return 0
@@ -824,15 +869,18 @@ agy_sync_daemon_workdir() {
 
 while true; do
     # Defaults, then the config file
-    USE_CLAUDE=yes; USE_ANTIGRAVITY=no; CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; AGY_MODE=""; AGY_NAME=""; AGY_PERMISSION_MODE=bypassPermissions; AGY_MODEL=""; AGY_EFFORT=""; AGY_SANDBOX=no; AGY_DEBUG=no; SHARED_AI_DIRS=yes; AUTO_LOGIN_NOTIFY=yes; LOGIN_RETRY_MINUTES=60; LOGIN_CODE_HINT=""; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; INBOX_BACKEND=auto; SKIP_ARCHIVED=yes; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120; SHARED_MEMORY_DIR=""
+    USE_CLAUDE=yes; USE_ANTIGRAVITY=no; CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; AGY_MODE=""; AGY_NAME=""; AGY_PERMISSION_MODE=bypassPermissions; AGY_MODEL=""; AGY_EFFORT=""; AGY_SANDBOX=no; AGY_DEBUG=no; SHARED_AI_DIRS=yes; AUTO_LOGIN_NOTIFY=yes; LOGIN_RETRY_MINUTES=60; LOGIN_CODE_HINT=""; LOGIN_NOTIFY_CMD=""; LOGIN_CODE_FILE=""; NTFY_URL=""; NTFY_TOPIC=""; NTFY_TOKEN_FILE=""; NTFY_READ_TOKEN_FILE=""; NTFY_WRITE_TOKEN_FILE=""; NTFY_NAME=""; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; INBOX_BACKEND=auto; SKIP_ARCHIVED=yes; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120; SHARED_MEMORY_DIR=""
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
     eff_agy_mode="${AGY_MODE:-$CLAUDE_MODE}"
     eff_agy_name="${AGY_NAME:-$CLAUDE_NAME}"
     [ "$USE_CLAUDE" = "yes" ] && share_memory
     sync_shared_ai_dirs
+    ntfy_login_sync
 
     # Keep logs small
     [ "$({ wc -c < "$LOG"; } 2>/dev/null || echo 0)" -gt 1000000 ] && tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+    NLOG="$TARGET_DIR/logs/ntfy-login.log"
+    [ "$({ wc -c < "$NLOG"; } 2>/dev/null || echo 0)" -gt 1000000 ] && tail -n 500 "$NLOG" > "$NLOG.tmp" && mv "$NLOG.tmp" "$NLOG"
     DLOG="$TARGET_DIR/logs/rc-debug.log"
     [ "$({ wc -c < "$DLOG"; } 2>/dev/null || echo 0)" -gt 20000000 ] && mv -f "$DLOG" "$DLOG.1"
     AGY_DLOG="$TARGET_DIR/logs/agy-debug.log"
@@ -1108,6 +1156,404 @@ EOF
 chmod +x "$HOME/.local/bin/claude-bootstrap.sh.new" "$TARGET_DIR/session_hook.default.sh" "$TARGET_DIR/session_hook.agy.sh" "$TARGET_DIR/session_hook.user.sh"
 mv -f "$HOME/.local/bin/claude-bootstrap.sh.new" "$HOME/.local/bin/claude-bootstrap.sh"
 
+# 5a0. Built-in ntfy login helper: claude-ntfy-login.py (pure Python 3 stdlib, Linux & macOS)
+cat > "$HOME/.local/bin/claude-ntfy-login.py.new" <<'PYEOF'
+#!/usr/bin/env python3
+"""Built-in ntfy login listener and notifier for claude-rc-service.
+
+Configured via ~/.claude/service.env (or environment variables):
+  NTFY_URL               Base URL of the ntfy server (e.g. https://ntfy.example.com)
+  NTFY_TOPIC             Topic to subscribe to and publish login messages to (e.g. infra)
+  NTFY_TOKEN_FILE        File (chmod 600) with read+write ntfy Bearer token (optional)
+  NTFY_READ_TOKEN_FILE   Optional read-only token file (overrides NTFY_TOKEN_FILE on read)
+  NTFY_WRITE_TOKEN_FILE  Optional write-only token file (overrides NTFY_TOKEN_FILE on write)
+  NTFY_NAME              Machine prefix (default: CLAUDE_NAME or short hostname, lowercased)
+
+Commands handled on the topic (case-insensitive, addressed to <name>):
+  /<name>-login [claude|agy]                Start headless login and send OAuth link
+  /<name>-login [claude|agy] <code>         Complete sign-in and start Remote Control
+  /login <name> [claude|agy] [<code>]       Alias for /<name>-login
+  /login-<name> [claude|agy] [<code>]       Alias for /<name>-login
+  /<name>-login-status                      Show Claude & Antigravity auth/daemon status
+  /login-status [<name>]                    Show status (all machines if <name> omitted)
+  /<name>-login-stop [claude|agy]           Stop a waiting headless login session
+  /login-stop <name> [claude|agy]           Alias for /<name>-login-stop
+  /login-help [<name>]                      Print compact command summary
+
+Usage:
+  claude-ntfy-login.py                      Run streaming listener (supervised by watchdog)
+  claude-ntfy-login.py --notify <message>   Publish a login notification and exit
+"""
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+TARGET_DIR = os.path.expanduser("~/.claude")
+ENV_FILE = os.path.join(TARGET_DIR, "service.env")
+STATE_FILE = os.path.join(TARGET_DIR, "state", "ntfy-login.json")
+CLAUDE_SVC = os.path.expanduser("~/.local/bin/claude-service")
+
+
+def load_env_file(path):
+    cfg = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                else:
+                    try:
+                        parts = shlex.split(v, comments=True)
+                        v = parts[0] if parts else ""
+                    except ValueError:
+                        pass
+                cfg[k] = v
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+def get_config():
+    file_cfg = load_env_file(ENV_FILE)
+
+    def val(key, default=""):
+        if key in os.environ and os.environ[key] != "":
+            return os.environ[key]
+        return file_cfg.get(key, default)
+
+    url = val("NTFY_URL").rstrip("/")
+    topic = val("NTFY_TOPIC").strip("/")
+    raw_name = (val("NTFY_NAME") or val("CLAUDE_NAME") or socket.gethostname().split(".")[0]).strip().lower()
+    name = re.sub(r"[^a-z0-9._-]+", "-", raw_name).strip("-") or "host"
+    token_file = val("NTFY_TOKEN_FILE")
+    read_token_file = val("NTFY_READ_TOKEN_FILE") or token_file
+    write_token_file = val("NTFY_WRITE_TOKEN_FILE") or token_file
+    use_claude = val("USE_CLAUDE", "yes").lower() == "yes"
+    use_agy = val("USE_ANTIGRAVITY", "no").lower() == "yes"
+    return {
+        "url": url,
+        "topic": topic,
+        "name": name,
+        "read_token_file": read_token_file,
+        "write_token_file": write_token_file,
+        "use_claude": use_claude,
+        "use_agy": use_agy,
+    }
+
+
+def read_token(path):
+    if not path:
+        return ""
+    try:
+        with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError as e:
+        log(f"token read failed ({path}): {e}")
+        return ""
+
+
+def log(msg):
+    sys.stdout.write(time.strftime("%F %T ") + msg + "\n")
+    sys.stdout.flush()
+
+
+def publish(cfg, text, title=None, tags="bot,robot", priority=None):
+    url, topic, name = cfg["url"], cfg["topic"], cfg["name"]
+    if not url or not topic:
+        raise RuntimeError("NTFY_URL or NTFY_TOPIC not configured")
+    headers = {
+        "User-Agent": "claude-ntfy-login/1.0",
+        "Title": title or f"{name} · Login",
+        "Tags": tags,
+    }
+    tok = read_token(cfg["write_token_file"])
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    if priority is not None:
+        headers["Priority"] = str(priority)
+    req = urllib.request.Request(f"{url}/{topic}", data=text.encode("utf-8"), method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        resp.read()
+
+
+def tmux_has(session):
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", session], capture_output=True, timeout=5).returncode == 0
+    except OSError:
+        return False
+
+
+def parse_command(text, name):
+    parts = text.strip().split()
+    if not parts or not parts[0].startswith("/"):
+        return None
+    cmd = parts[0].lower()
+    rest = parts[1:]
+
+    if cmd in (f"/{name}-login", f"/login-{name}"):
+        return ("login", rest)
+    if cmd == "/login" and rest and rest[0].lower() == name:
+        return ("login", rest[1:])
+
+    if cmd in (f"/{name}-login-status", f"/login-status-{name}"):
+        return ("status", [])
+    if cmd == "/login-status" and (not rest or rest[0].lower() == name):
+        return ("status", [])
+
+    if cmd in (f"/{name}-login-stop", f"/login-stop-{name}"):
+        return ("stop", rest)
+    if cmd == "/login-stop" and rest and rest[0].lower() == name:
+        return ("stop", rest[1:])
+
+    if cmd == "/login-help" and (not rest or rest[0].lower() == name):
+        return ("help", [])
+
+    return None
+
+
+def extract_backend(args):
+    if args and args[0].lower() in ("claude", "agy", "antigravity"):
+        b = "agy" if args[0].lower() in ("agy", "antigravity") else "claude"
+        return b, args[1:]
+    return None, args
+
+
+def pick_backend_for_start(cfg):
+    if cfg["use_agy"] and not cfg["use_claude"]:
+        return "agy"
+    if cfg["use_claude"] and not cfg["use_agy"]:
+        return "claude"
+    try:
+        ca = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=10)
+        if '"loggedIn": true' not in ca.stdout and '"loggedIn":true' not in ca.stdout:
+            return "claude"
+    except OSError:
+        return "agy"
+    return "agy"
+
+
+def pick_backend_for_code(cfg):
+    has_agy = tmux_has("agy-login")
+    has_claude = tmux_has("claude-login")
+    if has_agy and not has_claude:
+        return "agy"
+    if has_claude:
+        return "claude"
+    if cfg["use_agy"] and not cfg["use_claude"]:
+        return "agy"
+    return "claude"
+
+
+def handle_login(cfg, args):
+    backend, rest = extract_backend(args)
+    if rest:
+        code = rest[0]
+        if backend is None:
+            backend = pick_backend_for_code(cfg)
+        log(f"command: login-code backend={backend} (code redacted)")
+        r = subprocess.run(
+            [CLAUDE_SVC, f"--{backend}", "login-code", "-"],
+            input=code + "\n",
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        out = (r.stdout + r.stderr).strip()
+        # claude-service login-code sends its own ntfy message via login_notify on normal outcomes.
+        if "login: " in out and "could not send the notification" not in out:
+            return None
+        return out or f"login-code failed (exit {r.returncode})"
+
+    if backend is None:
+        backend = pick_backend_for_start(cfg)
+    log(f"command: login start backend={backend}")
+    r = subprocess.run([CLAUDE_SVC, f"--{backend}", "login"], capture_output=True, text=True, timeout=45)
+    # claude-service login pushes the sign-in link via login_notify on success.
+    if r.returncode == 0 and "could not send the notification" not in (r.stdout + r.stderr):
+        return None
+    return (r.stdout + r.stderr).strip() or f"login failed (exit {r.returncode})"
+
+
+def handle_status(cfg):
+    log("command: login-status")
+    r = subprocess.run([CLAUDE_SVC, "status"], capture_output=True, text=True, timeout=15)
+    prefixes = ("backends:", "claude auth:", "claude tmux:", "agy daemon:", "agy tmux:", "ntfy login:")
+    lines = [ln for ln in r.stdout.splitlines() if ln.startswith(prefixes)]
+    if tmux_has("claude-login"):
+        ls = subprocess.run([CLAUDE_SVC, "--claude", "login-status"], capture_output=True, text=True, timeout=10)
+        if ls.stdout.strip():
+            lines.append("claude login: " + ls.stdout.strip().replace("\n", "; "))
+    if tmux_has("agy-login"):
+        ls = subprocess.run([CLAUDE_SVC, "--agy", "login-status"], capture_output=True, text=True, timeout=10)
+        if ls.stdout.strip():
+            lines.append("agy login: " + ls.stdout.strip().replace("\n", "; "))
+    return "\n".join(lines) or r.stdout.strip() or "status unavailable"
+
+
+def handle_stop(cfg, args):
+    backend, _ = extract_backend(args)
+    log(f"command: login-stop backend={backend or 'all'}")
+    targets = [backend] if backend else ["claude", "agy"]
+    out = []
+    for b in targets:
+        if backend or tmux_has("agy-login" if b == "agy" else "claude-login"):
+            r = subprocess.run([CLAUDE_SVC, f"--{b}", "login-stop"], capture_output=True, text=True, timeout=10)
+            msg = (r.stdout + r.stderr).strip()
+            if msg:
+                out.append(msg)
+    return "\n".join(out) if out else "no login running"
+
+
+def handle_help(cfg):
+    n = cfg["name"]
+    return (
+        f"/{n}-login [claude|agy] [<code>] - start sign-in or submit code\n"
+        f"/{n}-login-status (or /login-status) - auth & daemon status\n"
+        f"/{n}-login-stop [claude|agy] - stop waiting login\n"
+        f"(aliases: /login {n} ..., /login-status {n}, /login-stop {n})"
+    )
+
+
+def load_since():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            val = json.load(f).get("since")
+            if val:
+                return str(val)
+    except Exception:
+        pass
+    return str(int(time.time()))
+
+
+def save_since(since):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"since": since}, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def run_listener():
+    stop_flag = [False]
+
+    def _sig(_signum, _frame):
+        stop_flag[0] = True
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    since = load_since()
+    backoff = 10
+    while not stop_flag[0]:
+        cfg = get_config()
+        if not cfg["url"] or not cfg["topic"]:
+            log("NTFY_URL or NTFY_TOPIC not set; exiting")
+            return
+        headers = {"User-Agent": "claude-ntfy-login/1.0"}
+        tok = read_token(cfg["read_token_file"])
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
+        stream_url = f"{cfg['url']}/{cfg['topic']}/json?since={since}"
+        try:
+            req = urllib.request.Request(stream_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                backoff = 10
+                for raw in resp:
+                    if stop_flag[0]:
+                        return
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("event") != "message":
+                        continue
+                    ev_id = ev.get("id")
+                    if ev_id:
+                        since = str(ev_id)
+                        save_since(since)
+                    tags = set(ev.get("tags") or [])
+                    if tags & {"bot", "hub"}:
+                        continue
+                    text = ev.get("message", "")
+                    parsed = parse_command(text, cfg["name"])
+                    if not parsed:
+                        continue
+                    action, args = parsed
+                    try:
+                        if action == "login":
+                            out = handle_login(cfg, args)
+                            title = f"{cfg['name']} · Login"
+                        elif action == "status":
+                            out = handle_status(cfg)
+                            title = f"{cfg['name']} · Login Status"
+                        elif action == "stop":
+                            out = handle_stop(cfg, args)
+                            title = f"{cfg['name']} · Login"
+                        elif action == "help":
+                            out = handle_help(cfg)
+                            title = f"{cfg['name']} · Login Help"
+                        else:
+                            out = None
+                            title = None
+                    except Exception as e:
+                        log(f"handler error ({action}): {e}")
+                        out = f"error: {e}"
+                        title = f"{cfg['name']} · Login"
+                    if out:
+                        try:
+                            publish(cfg, f"{cfg['name']}: {out}", title=title, tags="bot,robot")
+                        except Exception as e:
+                            log(f"publish failed: {e}")
+            time.sleep(3)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                backoff = min(max(backoff * 2, 60), 300)
+                log(f"stream HTTP 429 (rate limited); sleeping {backoff}s")
+            else:
+                log(f"stream HTTP {e.code}: {e.reason}; sleeping {backoff}s")
+                backoff = min(backoff * 2, 60)
+            time.sleep(backoff)
+        except Exception as e:
+            log(f"stream error: {e}; sleeping {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--notify":
+        cfg = get_config()
+        msg = sys.argv[2]
+        publish(cfg, f"{cfg['name']}: {msg}", title=f"{cfg['name']} · Login", tags="bot,key", priority=5)
+        return
+    run_listener()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod +x "$HOME/.local/bin/claude-ntfy-login.py.new"
+mv -f "$HOME/.local/bin/claude-ntfy-login.py.new" "$HOME/.local/bin/claude-ntfy-login.py"
+
 # 5a. Command line helper: claude-service (and symlink agy-service)
 cat > "$HOME/.local/bin/claude-service.new" <<'EOF'
 #!/bin/bash
@@ -1164,9 +1610,25 @@ set_env_var() {
 
 LOGIN_SESSION="claude-login"   # tmux session of 'claude-service login' (default tmux socket, never kill-server)
 AGY_LOGIN_SESSION="agy-login"  # tmux session of 'claude-service --agy login'
-login_notify() {   # $1 = text for LOGIN_NOTIFY_CMD (it reads $CLAUDE_LOGIN_MESSAGE); silent when unset
-    [ -n "$LOGIN_NOTIFY_CMD" ] || return 0
-    CLAUDE_LOGIN_MESSAGE="$1" bash -c "$LOGIN_NOTIFY_CMD" >/dev/null 2>&1 || echo "login: could not send the notification"
+NTFY_HELPER="$HOME/.local/bin/claude-ntfy-login.py"
+login_notify() {   # $1 = text for LOGIN_NOTIFY_CMD or built-in ntfy (reads $CLAUDE_LOGIN_MESSAGE); silent when unset
+    if [ -n "${LOGIN_NOTIFY_CMD:-}" ]; then
+        CLAUDE_LOGIN_MESSAGE="$1" bash -c "$LOGIN_NOTIFY_CMD" >/dev/null 2>&1 || echo "login: could not send the notification"
+    elif [ -n "${NTFY_URL:-}" ] && [ -n "${NTFY_TOPIC:-}" ] && [ -f "$NTFY_HELPER" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$NTFY_HELPER" --notify "$1" >/dev/null 2>&1 || echo "login: could not send the notification"
+    fi
+}
+default_login_hint() {   # $1 = claude|agy
+    if [ -n "${LOGIN_CODE_HINT:-}" ]; then
+        printf '%s' "$LOGIN_CODE_HINT"
+    elif [ -n "${NTFY_URL:-}" ] && [ -n "${NTFY_TOPIC:-}" ]; then
+        local nm; nm=$(printf '%s' "${NTFY_NAME:-${CLAUDE_NAME:-$(hostname -s)}}" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9._-')
+        printf 'Reply on ntfy with: /%s-login %s <code>' "${nm:-host}" "$1"
+    elif [ "$1" = "agy" ]; then
+        printf 'claude-service --agy login-code <code>'
+    else
+        printf 'claude-service login-code <code>'
+    fi
 }
 repo_version() { grep -m1 '^SCRIPT_VERSION=' "$REPO_DIR/setup-claude-service.sh" 2>/dev/null | cut -d'"' -f2; }
 installed_version() { cat "$TARGET_DIR/state/installed-version" 2>/dev/null || echo "unknown (installed by an older installer)"; }
@@ -1220,6 +1682,17 @@ case "${1:-status}" in
                 [ -n "${SHARED_MEMORY_DIR:-}" ] && [ "$(readlink -f "$HOME/.gemini/config/memory" 2>/dev/null)" = "$(readlink -f "$SHARED_MEMORY_DIR" 2>/dev/null)" ] && s_list="$s_list memory"
                 echo "shared dirs:${s_list:- (pending next sync)}"
             fi
+        fi
+        if [ -n "${NTFY_URL:-}" ] && [ -n "${NTFY_TOPIC:-}" ]; then
+            ntfy_nm=$(printf '%s' "${NTFY_NAME:-${CLAUDE_NAME:-$(hostname -s)}}" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9._-')
+            ntfy_st="stopped"
+            npid=$(cat "$TARGET_DIR/state/ntfy-login.pid" 2>/dev/null || true)
+            if [ -n "$npid" ] && [[ "$npid" =~ ^[0-9]+$ ]] && kill -0 "$npid" 2>/dev/null; then
+                case "$(ps -p "$npid" -o command= 2>/dev/null || true)" in
+                    *claude-ntfy-login.py*) ntfy_st="active (pid $npid)" ;;
+                esac
+            fi
+            echo "ntfy login: $ntfy_st (topic $NTFY_TOPIC, /${ntfy_nm}-login)"
         fi
         echo "installed:  $(installed_version)"
         echo "repo:       $(repo_version) ($(git -C "$REPO_DIR" log -1 --format='%h %cd' --date=short 2>/dev/null))"
@@ -1313,7 +1786,7 @@ case "${1:-status}" in
                         echo "login: no Antigravity sign-in link appeared (may already be signed in: tmux attach -t $AGY_LOGIN_SESSION)"
                         exit 1
                     fi
-                    hint="${LOGIN_CODE_HINT:-claude-service --agy login-code <code>}"
+                    hint=$(default_login_hint agy)
                     echo "Antigravity sign-in link: $url"
                     login_notify "Antigravity login for $(hostname -s). 1. Open this link and sign in: $url 2. Copy the code shown. 3. Send it back: $hint"
                     echo "Waiting for the code: $hint" ;;
@@ -1323,7 +1796,7 @@ case "${1:-status}" in
                     tmux has-session -t "$AGY_LOGIN_SESSION" 2>/dev/null || { echo "login: no Antigravity login running"; login_notify "Antigravity login: no login running on $(hostname -s)."; exit 1; }
                     pane=$(tmux capture-pane -p -t "$AGY_LOGIN_SESSION")
                     if [[ "$pane" == *EXIT=* ]]; then
-                        echo "login: Antigravity login already finished"; exit 1
+                        echo "login: Antigravity login already finished"; login_notify "Antigravity login: already finished on $(hostname -s). Ask for a new link if needed."; exit 1
                     fi
                     tmux send-keys -t "$AGY_LOGIN_SESSION" -l -- "$code"; tmux send-keys -t "$AGY_LOGIN_SESSION" Enter
                     echo "login: code sent to Antigravity, waiting for sign-in and starting Remote Control..."
@@ -1375,7 +1848,7 @@ case "${1:-status}" in
                         [ -n "$url" ] && break; sleep 1
                     done
                     [ -n "$url" ] || { echo "login: no sign-in link appeared (look with: tmux attach -t $LOGIN_SESSION)"; exit 1; }
-                    hint="${LOGIN_CODE_HINT:-claude-service login-code <code> (or /login <code> to the hub)}"
+                    hint=$(default_login_hint claude)
                     echo "Sign-in link: $url"
                     login_notify "Claude login for $(hostname -s). 1. Open this link and sign in: $url 2. Copy the code the page shows. 3. Send it back: $hint"
                     echo "Waiting for the code: $hint" ;;

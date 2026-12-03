@@ -109,6 +109,12 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `FORGE_USER` | empty | The bot's forge account name (what gets assigned/mentioned). Empty = asked from the API, which needs the extra token scope `read:user`. Set it. |
 | `FORGE_ALLOWED_AUTHORS` | empty | Space separated forge users. Only issues or comments from them are delivered. Empty = everybody (fine only on a fully private forge: issue text is untrusted input). |
 | `FORGE_POLL_SECONDS` | `120` | Seconds between polls. |
+| `NTFY_URL` | empty | Built-in ntfy login (since 2.24.0): base URL of the ntfy server, e.g. `https://ntfy.example.com`. With `NTFY_TOPIC` set, the watchdog runs `~/.local/bin/claude-ntfy-login.py` to listen for `/<name>-login` commands and send OAuth links automatically. Empty = off. |
+| `NTFY_TOPIC` | empty | ntfy topic for login commands and sign-in notifications (e.g. `infra`). Empty = off. |
+| `NTFY_TOKEN_FILE` | empty | File (`chmod 600`) with a read+write ntfy Bearer token (used for both subscribe and publish unless overridden below). Empty = unauthenticated. |
+| `NTFY_READ_TOKEN_FILE` | empty | Optional read-only ntfy token file for subscribing (overrides `NTFY_TOKEN_FILE` on read, for split read/write setups). |
+| `NTFY_WRITE_TOKEN_FILE` | empty | Optional write-only ntfy token file for publishing (overrides `NTFY_TOKEN_FILE` on write, for split read/write setups). |
+| `NTFY_NAME` | empty (`CLAUDE_NAME` / hostname) | Machine prefix for ntfy login commands (e.g. `myhost` -> `/myhost-login`, `/login myhost`, `/myhost-login-status`). Lowercased; spaces replaced with `-`. |
 | `CLAUDE_TOKEN_FILE` | empty | Deprecated, ignored (setup-token tokens do not work for Remote Control, see below). |
 | `SKIP_ARCHIVED` | `yes` | `server` mode: if you archived the session in claude.ai/code, Claude exits; the watchdog then starts it again **without** `--continue`, so the archived session is not reattached (and thereby un-archived). The machine stays listed with no session open. Detected from the run's own debug log `~/.claude/logs/rc-run.log` (emptied at every start; with `CLAUDE_DEBUG=yes` it is appended to `rc-debug.log`). `no` = always `--continue`. |
 | `SHARED_MEMORY_DIR` | empty | Shared auto-memory folder (since 2.22.0). Claude Code keeps memory per working directory (`~/.claude/projects/<dir>/memory`), so one machine can end up with several memory folders. Once a minute the watchdog turns every memory folder that is empty or missing into a link to this folder, so Remote Control sessions, inbox sessions and Claude Code started by hand read and write the same files. A memory folder with files is never touched; it is reported once in `daemon.log` (merge it by hand). A folder that already links elsewhere is left alone. Example: `SHARED_MEMORY_DIR=$HOME/.claude/projects/-opt-cicd/memory`. Applies when the watchdog next starts (`NO_RESTART=yes` installs without restarting). Empty = off. |
@@ -275,13 +281,25 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 
 When the login has run out (the Remote Control session stops with "not signed in"), the sign-in can be done from anywhere with a browser:
 
-1. **Claude:** `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. **Antigravity:** `claude-service --agy login` (or `agy-service login`) starts `agy` with Remote SSH OAuth in `agy-login` and prints the Google sign-in link. The link is also sent with `LOGIN_NOTIFY_CMD`, which runs with the text in `$CLAUDE_LOGIN_MESSAGE` (empty = print only).
+1. **Claude:** `claude-service login` starts `claude auth login --claudeai` in the tmux session `claude-login` (default tmux socket, separate from `claude-service`) and prints the sign-in link. **Antigravity:** `claude-service --agy login` (or `agy-service login`) starts `agy` with Remote SSH OAuth in `agy-login` and prints the Google sign-in link. The link is also sent via `LOGIN_NOTIFY_CMD` (or built-in ntfy when `NTFY_URL` and `NTFY_TOPIC` are set).
 2. Open the link, sign in, and copy the code the page shows.
-3. Send the code back, either on the machine with `claude-service [--agy] login-code <code>` (use `-` to read it from stdin) or through the queue: write it to `LOGIN_CODE_FILE`; the watchdog pastes it into whichever login session (`claude-login` or `agy-login`) is waiting and deletes the file. On beat, ntfy-hub writes the queue file for `/login <code>`.
+3. Send the code back, either on the machine with `claude-service [--agy] login-code <code>` (use `-` to read it from stdin), via built-in ntfy (`/<name>-login [claude|agy] <code>`), or through the queue file `LOGIN_CODE_FILE` (the watchdog pastes it into whichever login session is waiting and deletes the file).
 
-`claude-service [--agy] login-status` shows whether the login waits for a code, finished (and signed in), or is not running; `claude-service [--agy] login-stop` ends it. `login-code` is refused unless the login waits for a code, and the code is never printed or put into a notification. The link is safe to share. The code is single-use and expires quickly; any channel that carries it (ntfy, a chat) sees it, so only use one you trust.
+`claude-service [--agy] login-status` shows whether the login waits for a code, finished (and signed in), or is not running; `claude-service [--agy] login-stop` ends it. `login-code` is refused unless the login waits for a code, and the code is never printed, logged, or put into a notification. The link is safe to share. The code is single-use and expires quickly; any channel that carries it (ntfy, a chat) sees it, so only use one you trust.
 
-Settings in `~/.claude/service.env` (added with defaults by the installer): `LOGIN_NOTIFY_CMD`, `LOGIN_CODE_FILE`, `LOGIN_CODE_HINT` (optional reply hint included in notifications, e.g. `Reply on ntfy with: /ubiter-login <code>`), `AUTO_LOGIN_NOTIFY` (default `yes`: when Claude or Antigravity is not signed in and `LOGIN_NOTIFY_CMD` is set, the watchdog automatically starts headless login and pushes the OAuth link), and `LOGIN_RETRY_MINUTES` (default `60`: cooldown between automatic notifications per backend). Once `login-code` completes sign-in, it automatically starts Remote Control (`agy remote-control start` / `claude.service`) and sends a confirmation notification. Example for beat: `LOGIN_NOTIFY_CMD='/usr/bin/python3 -I /opt/ntfy-hub/hub.py notify --topic infra --title "beat · Claude login" --priority 5 --tags key --message "$CLAUDE_LOGIN_MESSAGE"'` and `LOGIN_CODE_FILE=/srv/data/ntfy-hub/login-code`.
+### Built-in ntfy login (since 2.24.0)
+
+Set `NTFY_URL`, `NTFY_TOPIC`, and `NTFY_TOKEN_FILE` (or split `NTFY_READ_TOKEN_FILE` + `NTFY_WRITE_TOKEN_FILE`) in `~/.claude/service.env` on any Linux or macOS machine. The watchdog automatically runs `~/.local/bin/claude-ntfy-login.py` (no extra daemon or systemd unit needed), pushes sign-in links automatically when a backend signs out (`AUTO_LOGIN_NOTIFY=yes`), and handles commands addressed to this machine (`<name>` = `NTFY_NAME`, falling back to `CLAUDE_NAME` / short hostname):
+
+- `/<name>-login [claude|agy]` (or `/login <name> [claude|agy]`): start headless login and push the OAuth link (omitting the backend auto-picks whichever enabled backend is signed out).
+- `/<name>-login [claude|agy] <code>` (or `/login <name> [claude|agy] <code>`): complete sign-in and auto-start Remote Control.
+- `/<name>-login-status` (or `/login-status [<name>]`): show auth and daemon status (plain `/login-status` is answered by every machine on the topic).
+- `/<name>-login-stop [claude|agy]` (or `/login-stop <name> [claude|agy]`): stop a waiting login session.
+- `/login-help [<name>]`: show the login commands for this machine.
+
+Messages tagged `bot` or `hub` are ignored (no feedback loops), the last processed message ID is persisted in `~/.claude/state/ntfy-login.json` (first start begins at `now`, never replaying history), and OAuth codes are redacted in `~/.claude/logs/ntfy-login.log`.
+
+Custom hooks in `~/.claude/service.env` still work and take precedence when set: `LOGIN_NOTIFY_CMD` (receives `$CLAUDE_LOGIN_MESSAGE`), `LOGIN_CODE_FILE`, `LOGIN_CODE_HINT` (default when ntfy is configured: `Reply on ntfy with: /<name>-login <backend> <code>`), `AUTO_LOGIN_NOTIFY` (default `yes`), and `LOGIN_RETRY_MINUTES` (default `60`). Once `login-code` completes sign-in, it automatically starts Remote Control (`agy remote-control start` / `claude.service`) and sends a confirmation notification.
 
 ## Re-running the installer
 
@@ -289,7 +307,8 @@ Safe at any time: `service.env` is kept (new settings are appended with their de
 
 ## What the installer writes
 
-- `~/.local/bin/claude-bootstrap.sh`: the watchdog (manages Claude Code and/or Antigravity CLI in parallel).
+- `~/.local/bin/claude-bootstrap.sh`: the watchdog (manages Claude Code and/or Antigravity CLI in parallel, plus the built-in ntfy login listener when configured).
+- `~/.local/bin/claude-ntfy-login.py`: built-in ntfy login listener and notifier (pure Python 3 stdlib, Linux & macOS).
 - `~/.local/bin/claude-service` and symlink `~/.local/bin/agy-service`: the command line helper above; `~/.claude/state/installed-version`: its version stamp.
 - `~/.claude/service.env`: the config above.
 - `~/.claude/session_hook.default.sh` & `~/.claude/session_hook.agy.sh`: default session hook and its Antigravity JSON wrapper (`injectSteps` -> `systemMessage`).
