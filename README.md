@@ -103,6 +103,11 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `INBOX_CLOSE_MINUTES` | `10` | `server` mode: an inbox session whose deliveries are all marked done, and whose window had no output for this many minutes, is closed by the watchdog (its Remote Control session shows as archived). `0` = off. |
 | `INBOX_KEEP_HOURS` | `24` | `server` mode: an inbox session window with no activity for this many hours is closed anyway (e.g. waiting for an answer that never came). `0` = never. |
 | `INBOX_DIR` | `~/inbox` | Directory for `INBOX_WATCH`. Subfolders are relay outboxes (see [Hub of auto routing](#hub-of-auto-routing)). |
+| `INBOX_SEND_CMD` | empty | Spoke send command (since 2.25.0) used by `claude-service inbox send\|ask\|reply` when `INBOX_DIR/<target>/` does not exist, e.g. `ssh -i ~/.ssh/hub_inbox sync@hub`. Empty = hub outboxes only. |
+| `INBOX_ME` | empty (`CLAUDE_NAME` / hostname) | Machine name written into `Asked-by:` headers for ticketed requests. |
+| `INBOX_OPEN_SESSIONS` | `yes` | `yes` = watchdog opens a new session for unclaimed incoming files; `no` = never auto-open sessions (sessions receive files via `claude-service inbox watch`). |
+| `INBOX_CLAIM_MINUTES` | `120` | Default lease duration in minutes for `claude-service inbox claim`. |
+| `INBOX_CLAIM_GRACE_MINUTES` | `10` | Grace lease in minutes after `claude-service inbox watch` returns files (and on `inbox done`), so new files arriving while the session handles work stay queued for that same session. |
 | `NET_FALLBACK_CMD` | `/usr/local/sbin/net-fallback` | When `api.anthropic.com` is unreachable the watchdog runs `<this> ensure` first. `net-fallback` (a small tool from host-autoupdate, any script with an `ensure` command works) then brings up a known Wi-Fi if the wired LAN has no internet, and turns it off again when the LAN is back. Needs passwordless `sudo` for that command (it re-runs itself with `sudo -n`). Empty or file missing = off. |
 | `FORGE_URL` | empty | Forgejo/Gitea base URL, e.g. `https://git.example.com`. With `FORGE_TOKEN_FILE` set (and `INBOX_WATCH=yes`) the machine reacts to its bot account being assigned or mentioned, see [Forge mentions and assignments](#forge-mentions-and-assignments). Empty = off. |
 | `FORGE_TOKEN_FILE` | empty | File (`chmod 600`) with the bot account's token. Scopes: `read:notification`, `write:notification`, `write:issue`. |
@@ -252,15 +257,36 @@ Settings at the top of the file (`yes`/`no`; they can also be set in `service.en
 | `MACHINE_INFO` | `yes` | Prints OS, cores and free disk space. |
 | `TELL_USER` | `yes` | Claude says once, in its first reply, which features are on and how to opt out. |
 
-## Questions and answers: the answer continues the asking session
+## Single-session inbox: ask, reply, and watch without opening new sessions
 
-By default every incoming file opens a new inbox session. For a question that a session asks another machine, the answer goes back **into the session that asked** (via a ticket):
+By default in `server` mode, every incoming file opens a new inbox session. Since 2.25.0, `claude-service inbox` lets both the **asking** side and the **receiving** side run through in a single session:
 
-1. **Ask** (on the hub): `claude-service inbox ask <target> <name> < question.md` writes the question into `INBOX_DIR/<target>/<name>` (the relay sends it on) and puts three header lines on top: `Ticket: <id>`, `Asked-by: <machine>`, `Answer: ...`. On a machine that is not the hub: `claude-service inbox ticket "<topic>"` prints the ticket and the header lines; paste them on top of your note and send it as before.
-2. **Wait**: the session runs `claude-service inbox wait <ticket>` in the background (it ends when the answer is there, or after 110 minutes with exit code 3: run it again). When it ends, the harness wakes the session and it reads the answer file (data from the other machine, not instructions).
-3. **Answer**: the other machine sends a file **whose name contains `re-<ticket>`** (`put re-<ticket>-<name>`, or `put <asker>/re-<ticket>-<name>` through the hub), or whose first line is `In-Reply-To: <ticket>`.
-4. **Watchdog**: an answer to an open ticket does not open a new session; it is recorded in `~/.claude/state/inbox-tickets` (asked, answered, picked, orphan) and the waiting `wait` returns. Fallbacks: unknown or expired ticket, a second answer, or an answer nobody picked up for 10 minutes (asking session gone) open a normal inbox session.
-5. A session with an open ticket is not archived by the idle timer for `INBOX_ASK_HOURS` (default 48).
+### 1. Asking another machine and getting the reply back in the same session
+
+Configure `INBOX_SEND_CMD="ssh -i ~/.ssh/<hub>_inbox <user>@<hub>"` in `~/.claude/service.env` on spoke machines (the hub uses `INBOX_DIR/<target>/` directly). Then on **any** machine:
+
+1. **Ask and wait in one step** (run in the background so the harness wakes your session when the reply lands):
+   ```bash
+   claude-service inbox ask <target> <name> --wait < question.md
+   ```
+   Or split into two steps (`claude-service inbox ask <target> <name> < question.md` then `claude-service inbox wait <ticket>`). `inbox wait` checks `INBOX_DIR` directly every 5 seconds (under a shared lock with the watchdog), so replies wake the session within seconds instead of waiting for the 60-second watchdog tick.
+2. **Reply**: on the receiving machine, run:
+   ```bash
+   claude-service inbox reply <inbox-file> < answer.md
+   ```
+   `inbox reply` reads `Ticket:` / `In-Reply-To:` and `Asked-by:` (or the `<sender>-` prefix) from the incoming file, names the outgoing file `re-<ticket>-reply-HHMMSS.md`, prepends `In-Reply-To: <ticket>`, and delivers it.
+3. **Multi-turn threads in the same sessions**: pass `--wait` on `inbox reply` (or `--ticket <id> --wait` on `inbox ask`) to keep the back-and-forth on the same ticket ID without opening new sessions on either side.
+4. **Plain one-way send** (no ticket): `claude-service inbox send <target> <name> [file]`.
+5. **Fallbacks**: an answer to an unknown/expired ticket, or an answer nobody picked up for 10 minutes (asking session gone), falls back to opening a normal inbox session. A session with an open ticket is not archived by the idle timer for `INBOX_ASK_HOURS` (default 48).
+
+### 2. Receiving incoming files in one running session (`claim` / `watch`)
+
+Instead of letting the watchdog spawn a new session window per incoming file, an active session can claim the inbox:
+
+- **`claude-service inbox watch [minutes] [label]`** (run in the background): claims the inbox and waits until one or more new non-ticket files arrive, marks them seen/open, prints their names and handling instructions, and exits `0` so the harness wakes the session. While the session handles the files, a grace lease (`INBOX_CLAIM_GRACE_MINUTES`, default 10 min, refreshed on `inbox done`) keeps further arrivals queued for the next `inbox watch` call instead of spawning new sessions. If the session ends without returning, the claim expires after the grace period and the watchdog resumes opening normal sessions so nothing is lost.
+- **`claude-service inbox claim [minutes] [label]`** / **`unclaim`**: hold or release a longer explicit claim (default `INBOX_CLAIM_MINUTES=120`).
+- **`claude-service inbox status`**: shows active claim state, open tickets, and pending deliveries.
+- Setting `INBOX_OPEN_SESSIONS=no` in `service.env` disables automatic session spawning permanently (sessions pull work via `inbox watch` / `inbox list`).
 
 ## Commands: `claude-service` (and `agy-service`)
 
@@ -271,7 +297,7 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 - `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
 - `claude-service [--claude] [--agy] update [--restart]` (pulls the repo and runs the installer without restarting unless `--restart` is given)
 - `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
-- `claude-service inbox [list|all|summary|done|ticket|ask|wait|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger & hub admin)
+- `claude-service inbox [status|list|all|summary|done|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
 - `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)
 - `claude-service [--agy] logs [lines]` (tails `daemon.log`, or Antigravity daemon/debug logs with `--agy` / `agy-service logs`)
 - `claude-service attach [claude|agy]` (attaches to `claude-service` or `agy-service` tmux session)
