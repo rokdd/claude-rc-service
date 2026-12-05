@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.25.1"
+SCRIPT_VERSION="2.26.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -1821,14 +1821,29 @@ case "${1:-status}" in
         git -C "$REPO_DIR" pull --ff-only 2>/dev/null || { git -C "$REPO_DIR" fetch origin && git -C "$REPO_DIR" reset --hard "origin/$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD)"; } || exit 1
         echo "repo: $old -> $(repo_version)"
         shift
-        do_restart=no; inst_args=()
+        # Default: restart, so the new watchdog runs at once. The restart is detached and delayed (~10 s), so a session
+        # that runs this command can still finish its reply. --no-restart (or NO_RESTART=yes) skips it.
+        do_restart=yes; [ "${NO_RESTART:-}" = "yes" ] && do_restart=no; inst_args=()
         for a in "$@"; do
-            if [ "$a" = "--restart" ]; then do_restart=yes; else inst_args+=("$a"); fi
+            case "$a" in
+                --restart) do_restart=yes ;;
+                --no-restart) do_restart=no ;;
+                *) inst_args+=("$a") ;;
+            esac
         done
         [ "$_opt_claude" = "yes" ] && inst_args+=("--claude")
         [ "$_opt_agy" = "yes" ] && inst_args+=("--agy")
-        if [ "$do_restart" = "yes" ]; then bash "$REPO_DIR/setup-claude-service.sh" "${inst_args[@]}"
-        else NO_RESTART=yes bash "$REPO_DIR/setup-claude-service.sh" "${inst_args[@]}"; echo "Not restarted: the new watchdog runs after 'claude-service restart'."; fi ;;
+        NO_RESTART=yes bash "$REPO_DIR/setup-claude-service.sh" "${inst_args[@]}" || exit 1
+        if [ "$do_restart" = "yes" ]; then
+            if [[ "$OSTYPE" == "darwin"* ]]; then
+                nohup sh -c "sleep 10; launchctl kickstart -k gui/$(id -u)/com.anthropic.claude" >/dev/null 2>&1 &
+            elif command -v systemd-run >/dev/null; then
+                systemd-run --user --quiet --collect --on-active=10 systemctl --user restart claude.service
+            else
+                nohup sh -c 'sleep 10; systemctl --user restart claude.service' >/dev/null 2>&1 &
+            fi
+            echo "claude.service restarts in ~10 s (running sessions end; use --no-restart to skip)."
+        else echo "Not restarted: the new watchdog runs after 'claude-service restart'."; fi ;;
     token)
         echo "Not supported: tokens from 'claude setup-token' are inference-only and Remote Control exits right after start with them."
         echo "Use the normal sign-in instead: run 'claude' and /login (attach with 'claude-service attach' if needed)."; exit 1 ;;
@@ -2664,7 +2679,7 @@ PY
             want_claude && echo "claude:      $(claude --version 2>/dev/null || echo 'not installed')"
             want_agy && echo "agy:         $(agy --version 2>/dev/null | head -1 || echo 'not installed')"
         fi ;;
-    *) echo "Usage: claude-service [--claude] [--agy] status|backend [--claude] [--agy]|sync-links|links|update [--restart]|name [new]|login|login-code|login-status|login-stop|inbox|restart|logs [lines]|attach [claude|agy]|version"; exit 1 ;;
+    *) echo "Usage: claude-service [--claude] [--agy] status|backend [--claude] [--agy]|sync-links|links|update [--no-restart]|name [new]|login|login-code|login-status|login-stop|inbox|restart|logs [lines]|attach [claude|agy]|version"; exit 1 ;;
 esac
 EOF
 chmod +x "$HOME/.local/bin/claude-service.new"

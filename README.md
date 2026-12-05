@@ -295,7 +295,7 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 - `claude-service status` (service, enabled backends, tmux/daemon state, modes, installed vs repo version, auth status, last log lines; exit code 1 when not running)
 - `claude-service backend [--claude] [--agy]` (shows or switches `USE_CLAUDE` / `USE_ANTIGRAVITY` in `service.env`)
 - `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
-- `claude-service [--claude] [--agy] update [--restart]` (pulls the repo and runs the installer without restarting unless `--restart` is given)
+- `claude-service [--claude] [--agy] update [--no-restart]` (pulls the repo, runs the installer and restarts `claude.service` about 10 s later, detached, so a session that runs it can still reply; running sessions end. `--no-restart` or `NO_RESTART=yes` skips the restart. Since 2.26.0; before, update did not restart unless `--restart` was given)
 - `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
 - `claude-service inbox [status|list|all|summary|done|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
 - `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)
