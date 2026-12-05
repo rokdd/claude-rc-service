@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.27.0"
+SCRIPT_VERSION="2.28.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -919,7 +919,7 @@ agy_sync_daemon_workdir() {
 
 while true; do
     # Defaults, then the config file
-    USE_CLAUDE=yes; USE_ANTIGRAVITY=no; CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; AGY_MODE=""; AGY_NAME=""; AGY_PERMISSION_MODE=bypassPermissions; AGY_MODEL=""; AGY_EFFORT=""; AGY_SANDBOX=no; AGY_DEBUG=no; SHARED_AI_DIRS=yes; AUTO_LOGIN_NOTIFY=yes; LOGIN_RETRY_MINUTES=60; LOGIN_CODE_HINT=""; LOGIN_NOTIFY_CMD=""; LOGIN_CODE_FILE=""; NTFY_URL=""; NTFY_TOPIC=""; NTFY_TOKEN_FILE=""; NTFY_READ_TOKEN_FILE=""; NTFY_WRITE_TOKEN_FILE=""; NTFY_NAME=""; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; INBOX_BACKEND=auto; SKIP_ARCHIVED=yes; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; INBOX_SEND_CMD=""; INBOX_ME=""; INBOX_OPEN_SESSIONS=yes; INBOX_CLAIM_MINUTES=120; INBOX_CLAIM_GRACE_MINUTES=10; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120; SHARED_MEMORY_DIR=""
+    USE_CLAUDE=yes; USE_ANTIGRAVITY=no; CLAUDE_MODE=server; CLAUDE_NAME=$(hostname -s); WORK_DIR="$HOME"; GIT_REPO_URL=""; CLAUDE_PERMISSION_MODE=bypassPermissions; CLAUDE_MODEL=haiku; KEEP_AWAKE=no; CLAUDE_DEBUG=no; AGY_MODE=""; AGY_NAME=""; AGY_PERMISSION_MODE=bypassPermissions; AGY_MODEL=""; AGY_EFFORT=""; AGY_SANDBOX=no; AGY_DEBUG=no; SHARED_AI_DIRS=yes; AUTO_LOGIN_NOTIFY=yes; LOGIN_RETRY_MINUTES=60; LOGIN_CODE_HINT=""; LOGIN_NOTIFY_CMD=""; LOGIN_CODE_FILE=""; NTFY_URL=""; NTFY_TOPIC=""; NTFY_TOKEN_FILE=""; NTFY_READ_TOKEN_FILE=""; NTFY_WRITE_TOKEN_FILE=""; NTFY_NAME=""; INBOX_WATCH=no; INBOX_DIR="$HOME/inbox"; INBOX_BACKEND=auto; SKIP_ARCHIVED=yes; NEW_SESSION_ON_START=no; CLAUDE_TOKEN_FILE=""; INBOX_KEEP_HOURS=24; INBOX_CLOSE_MINUTES=10; INBOX_ASK_HOURS=48; INBOX_TRUSTED=yes; INBOX_SEND_CMD=""; INBOX_ME=""; INBOX_OPEN_SESSIONS=yes; INBOX_CLAIM_MINUTES=120; INBOX_CLAIM_GRACE_MINUTES=10; NET_FALLBACK_CMD=""; FORGE_URL=""; FORGE_TOKEN_FILE=""; FORGE_USER=""; FORGE_ALLOWED_AUTHORS=""; FORGE_POLL_SECONDS=120; SHARED_MEMORY_DIR=""
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
     eff_agy_mode="${AGY_MODE:-$CLAUDE_MODE}"
     eff_agy_name="${AGY_NAME:-$CLAUDE_NAME}"
@@ -1050,21 +1050,30 @@ PY
                     # The machine stays listed either way. With CLAUDE_DEBUG=yes the run log is kept in rc-debug.log.
                     RUNLOG="$TARGET_DIR/logs/rc-run.log"
                     CONT="--continue"
-                    # RESUME_LAST=no: never reattach the last session, start a new one (the old one stays in claude.ai/code)
-                    [ "${RESUME_LAST:-no}" = "yes" ] || CONT=""
-                    if [ -f "$RUNLOG" ]; then
-                        if [ "$SKIP_ARCHIVED" = "yes" ] && grep -q '"reason":"archived","subtype":"end_session"' "$RUNLOG"; then
-                            echo "[$(date)] The last session was archived in claude.ai/code: starting without --continue"
-                            CONT=""
-                        fi
-                        [ "$CLAUDE_DEBUG" = "yes" ] && cat "$RUNLOG" >> "$DLOG"
+                    # RESUME_LAST=no: never reattach the last session
+                    [ "${RESUME_LAST:-yes}" = "yes" ] || CONT=""
+                    BPTR="$TARGET_DIR/projects/$(printf '%s' "$WORK_DIR" | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json"
+                    ARCH_MARK="$TARGET_DIR/state/archived-session"
+                    mkdir -p "$TARGET_DIR/state"
+                    PTR_SID=$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("sessionId",""))
+except Exception: pass' "$BPTR" 2>/dev/null)
+                    # If the last run ended because its session was archived in claude.ai/code, remember that
+                    # session id in a state file (the run log is emptied at every start, the mark must outlast it).
+                    if [ "$SKIP_ARCHIVED" = "yes" ] && [ -f "$RUNLOG" ] && grep -q '"reason":"archived","subtype":"end_session"' "$RUNLOG" && [ -n "$PTR_SID" ]; then
+                        echo "$PTR_SID" > "$ARCH_MARK"
+                        echo "[$(date)] The last session was archived in claude.ai/code: it will not be reattached"
+                    fi
+                    [ -f "$RUNLOG" ] && [ "$CLAUDE_DEBUG" = "yes" ] && cat "$RUNLOG" >> "$DLOG"
+                    if [ -n "$PTR_SID" ] && [ -f "$ARCH_MARK" ] && [ "$(cat "$ARCH_MARK")" = "$PTR_SID" ]; then
+                        CONT=""
+                    elif [ -f "$ARCH_MARK" ] && [ -n "$PTR_SID" ]; then
+                        rm -f "$ARCH_MARK"   # a newer session is in the pointer: the mark is obsolete
                     fi
                     # Without --continue, Claude Code still reattaches the session named in its bridge pointer
-                    # (~/.claude/projects/<dir>/bridge-pointer.json, "Adopted session ... re-queued via bridge/reconnect"),
-                    # even an archived one. Drop only the session from the pointer; the environment id stays, so the
-                    # machine keeps its entry in claude.ai/code.
+                    # ("Adopted session ... re-queued via bridge/reconnect"), even an archived one. Drop only the
+                    # session from the pointer; the environment id stays.
                     if [ -z "$CONT" ]; then
-                        BPTR="$TARGET_DIR/projects/$(printf '%s' "$WORK_DIR" | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json"
                         if [ -f "$BPTR" ] && python3 - "$BPTR" <<'PY2'
 import json, os, sys
 p = sys.argv[1]
@@ -1086,10 +1095,13 @@ PY2
                     fi
                     : > "$RUNLOG"
                     PM="$PM --debug-file $RUNLOG"
+                    # NEW_SESSION_ON_START=no (default): when the last session is not reattached, start with no session
+                    # open (--no-create-session-in-dir); the machine stays listed and you open a session when you need one.
+                    NOPRE=""; [ "${NEW_SESSION_ON_START:-no}" = "yes" ] || NOPRE="--no-create-session-in-dir"
                     if [ -n "$CONT" ]; then
-                        CMD="'$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM --continue || '$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM"
+                        CMD="'$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM --continue || '$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM $NOPRE"
                     else
-                        CMD="'$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM"
+                        CMD="'$CLAUDE' remote-control --name '$CLAUDE_NAME' $PM $NOPRE"
                     fi
                 fi
                 PREFIX=""
@@ -1137,7 +1149,7 @@ PY2
                     echo "[$(date)] Antigravity session missing, starting it in session mode"
                     agy_prepare_settings
                     AFLAGS=$(agy_cli_flags)
-                    if [ "${RESUME_LAST:-no}" = "yes" ]; then
+                    if [ "${RESUME_LAST:-yes}" = "yes" ]; then
                         ACMD="'$AGY' --continue --remote-control $AFLAGS || '$AGY' --remote-control $AFLAGS"
                     else
                         ACMD="'$AGY' --remote-control $AFLAGS"
