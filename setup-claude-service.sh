@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.25.0"
+SCRIPT_VERSION="2.25.1"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -1058,6 +1058,31 @@ PY
                             CONT=""
                         fi
                         [ "$CLAUDE_DEBUG" = "yes" ] && cat "$RUNLOG" >> "$DLOG"
+                    fi
+                    # Without --continue, Claude Code still reattaches the session named in its bridge pointer
+                    # (~/.claude/projects/<dir>/bridge-pointer.json, "Adopted session ... re-queued via bridge/reconnect"),
+                    # even an archived one. Drop only the session from the pointer; the environment id stays, so the
+                    # machine keeps its entry in claude.ai/code.
+                    if [ -z "$CONT" ]; then
+                        BPTR="$TARGET_DIR/projects/$(printf '%s' "$WORK_DIR" | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json"
+                        if [ -f "$BPTR" ] && python3 - "$BPTR" <<'PY2'
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict) or "sessionId" not in d:
+    sys.exit(1)
+d.pop("sessionId", None)
+with open(p + ".tmp", "w") as f:
+    json.dump(d, f)
+os.chmod(p + ".tmp", 0o600)
+os.replace(p + ".tmp", p)
+PY2
+                        then
+                            echo "[$(date)] Removed the last session from the bridge pointer, so it is not reopened"
+                        fi
                     fi
                     : > "$RUNLOG"
                     PM="$PM --debug-file $RUNLOG"
