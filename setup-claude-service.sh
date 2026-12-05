@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.28.0"
+SCRIPT_VERSION="2.29.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -1051,7 +1051,7 @@ PY
                     RUNLOG="$TARGET_DIR/logs/rc-run.log"
                     CONT="--continue"
                     # RESUME_LAST=no: never reattach the last session
-                    [ "${RESUME_LAST:-yes}" = "yes" ] || CONT=""
+                    [ "${RESUME_LAST:-no}" = "yes" ] || CONT=""
                     BPTR="$TARGET_DIR/projects/$(printf '%s' "$WORK_DIR" | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json"
                     ARCH_MARK="$TARGET_DIR/state/archived-session"
                     mkdir -p "$TARGET_DIR/state"
@@ -1149,7 +1149,7 @@ PY2
                     echo "[$(date)] Antigravity session missing, starting it in session mode"
                     agy_prepare_settings
                     AFLAGS=$(agy_cli_flags)
-                    if [ "${RESUME_LAST:-yes}" = "yes" ]; then
+                    if [ "${RESUME_LAST:-no}" = "yes" ]; then
                         ACMD="'$AGY' --continue --remote-control $AFLAGS || '$AGY' --remote-control $AFLAGS"
                     else
                         ACMD="'$AGY' --remote-control $AFLAGS"
