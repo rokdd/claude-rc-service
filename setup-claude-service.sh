@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.29.0"
+SCRIPT_VERSION="2.30.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -612,6 +612,21 @@ inbox_reap() {   # close inbox session windows across both Claude and Antigravit
     "$TMUX" has-session -t "$SESSION" 2>/dev/null && inbox_reap_session "$SESSION" "inbox-"
     "$TMUX" has-session -t "$AGY_SESSION" 2>/dev/null && inbox_reap_session "$AGY_SESSION" "agy-inbox-"
 }
+secret_check() {   # 2.30.0: secret files (*secret-*.gpg, OpenPGP) are moved to INBOX_DIR/secrets/ and never start a session; one ledger line each
+    local d="${INBOX_DIR:-$HOME/inbox}" f n m
+    [ -d "$d" ] || return 0
+    for f in "$d"/*; do
+        [ -f "$f" ] || continue
+        n=$(basename "$f")
+        [[ "$n" =~ (^|-)secret-[A-Za-z0-9._-]+\.gpg$ ]] || continue
+        m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
+        [ $(( $(date +%s) - m )) -ge 3 ] || continue          # still being written, next round
+        mkdir -p "$d/secrets" && chmod 700 "$d/secrets" || continue
+        mv -f "$f" "$d/secrets/$n" && chmod 600 "$d/secrets/$n" || continue
+        inbox_log "$n" done "" "secret kept in secrets/, no session started (claude-service secret install)"
+        logger -t secret "stored $n, no session" 2>/dev/null || true
+    done
+}
 # Hub of auto routing (inbox relay): every subfolder INBOX_DIR/<target>/ is an outbox for another machine. The watchdog sends each file in it
 # to that machine's inbox (no Claude/Antigravity session here) and moves it to <target>/.sent (kept 7 days). Targets are listed in
 # $TARGET_DIR/inbox-relay.conf, one per line: "<target> <ssh options and user@host>", e.g.
@@ -707,6 +722,7 @@ inbox_check() {
         [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
         m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
         [ $(( $(date +%s) - m )) -ge 5 ] || continue          # still being written, next round
+        [[ "$n" =~ (^|-)secret-[A-Za-z0-9._-]+\.gpg$ ]] && continue   # 2.30.0: secrets never start a session (secret_check moves them)
         sig="$n $m"
         grep -qxF "$sig" "$seen" && continue
         if [ "$first" = 1 ]; then
@@ -1233,6 +1249,7 @@ PY2
     if [ "$INBOX_WATCH" = "yes" ]; then
         inbox_relay
         forge_poll
+        secret_check
         inbox_backend_ready && inbox_check
         inbox_reap
     fi
@@ -2012,6 +2029,108 @@ case "${1:-status}" in
                 login-stop) tmux kill-session -t "$LOGIN_SESSION" 2>/dev/null && echo "login stopped" || echo "no login running" ;;
             esac
         fi ;;
+    secret)
+        # 2.30.0: OpenPGP secrets. Each machine has its own key ("<machine> secret inbox"); whoever imports it can send to it.
+        # Received ciphertext waits in INBOX_DIR/secrets/ (no session is started, see the watchdog); 'secret install' decrypts it to a
+        # file (mode 600) and deletes the ciphertext. Values are never printed or logged; the ledger keeps name, action and path only.
+        IDIR="${INBOX_DIR:-$HOME/inbox}"
+        SDIR="$IDIR/secrets"
+        SLOG="$TARGET_DIR/state/secret-log"
+        SME="${INBOX_ME:-${CLAUDE_NAME:-$(hostname -s)}}"
+        sec_uid() { printf '%s secret inbox' "$SME"; }
+        sec_log() { mkdir -p "$TARGET_DIR/state"; printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" "$3" >> "$SLOG"; }
+        sec_gpg() { command -v gpg >/dev/null 2>&1 || { echo "gpg is missing: sudo apt install gpg" >&2; exit 1; }; }
+        sec_fpr() { gpg --batch --list-keys --with-colons "$1" 2>/dev/null | awk -F: '/^fpr/{print $10; exit}'; }
+        case "${2:-help}" in
+            key)
+                sec_gpg
+                if ! gpg --batch --list-keys "$(sec_uid)" >/dev/null 2>&1; then
+                    umask 077
+                    gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "$(sec_uid) <$SME-secret-inbox@$(hostname -s).local>" ed25519 cert,sign never >/dev/null 2>&1 || { echo "key creation failed" >&2; exit 1; }
+                    gpg --batch --pinentry-mode loopback --passphrase '' --quick-add-key "$(sec_fpr "$(sec_uid)")" cv25519 encr never >/dev/null 2>&1 || { echo "encryption subkey failed" >&2; exit 1; }
+                    echo "created the secret key for $SME"
+                fi
+                echo "fingerprint: $(sec_fpr "$(sec_uid)")"
+                echo "public key (safe to share; other machines import it with 'claude-service secret import <file>'):"
+                gpg --batch --armor --export "$(sec_uid)" ;;
+            keys)
+                sec_gpg
+                gpg --batch --list-keys --with-colons 'secret inbox' 2>/dev/null | awk -F: '/^uid/{print $10}' | sort -u ;;
+            import)
+                sec_gpg
+                f="${3:-}"
+                [ -n "$f" ] && [ -f "$f" ] || { echo "usage: claude-service secret import <public-key-file>" >&2; exit 1; }
+                gpg --batch --import "$f" 2>&1 | grep -E 'imported|unchanged' || echo "nothing imported"
+                echo "check the fingerprint against the one the machine prints ('claude-service secret key')" ;;
+            send)
+                sec_gpg
+                tgt="${3:-}"; src="${4:-}"
+                [[ "$tgt" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,30}$ ]] || { echo "usage: claude-service secret send <machine> [file]   (plain text from file or stdin, encrypted to the machine's key)" >&2; exit 1; }
+                [ -z "$src" ] || [ -f "$src" ] || { echo "no such file: $src" >&2; exit 1; }
+                umask 077
+                id=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                name="secret-$id.gpg"
+                enc=$(mktemp "$TARGET_DIR/state/.secret-out.XXXXXX") || exit 1
+                if [ -n "$src" ]; then
+                    gpg --batch --yes --trust-model always -r "$tgt secret inbox" -o "$enc" -e "$src" 2>/dev/null
+                else
+                    gpg --batch --yes --trust-model always -r "$tgt secret inbox" -o "$enc" -e 2>/dev/null
+                fi || { rm -f "$enc"; echo "encryption failed: is the $tgt key imported? (claude-service secret keys)" >&2; exit 1; }
+                rc=0
+                if [ "$tgt" = "$SME" ]; then
+                    mkdir -p "$SDIR" && cp "$enc" "$SDIR/$name" && chmod 600 "$SDIR/$name" || rc=1
+                elif [ -d "$IDIR/$tgt" ]; then
+                    cp "$enc" "$IDIR/$tgt/$name" && chmod 640 "$IDIR/$tgt/$name" || rc=1
+                elif [ -n "${INBOX_SEND_CMD:-}" ]; then
+                    read -ra scmd <<< "$INBOX_SEND_CMD"
+                    for i in "${!scmd[@]}"; do
+                        case "${scmd[$i]}" in
+                            "~/"*) scmd[$i]="$HOME/${scmd[$i]:2}" ;;
+                        esac
+                    done
+                    "${scmd[@]}" put "$tgt/$name" < "$enc" >/dev/null 2>&1 || rc=1
+                else
+                    echo "cannot send to '$tgt': no folder $IDIR/$tgt and INBOX_SEND_CMD is not set" >&2; rc=1
+                fi
+                rm -f "$enc"
+                [ "$rc" = 0 ] || { echo "send failed" >&2; exit 1; }
+                sec_log "$name" sent "$tgt"
+                echo "sent $name to $tgt (encrypted; $tgt runs: claude-service secret install $name <file>)" ;;
+            list)
+                echo "waiting in $SDIR:"
+                ls -1 "$SDIR" 2>/dev/null | grep -E '(^|-)secret-.*\.gpg$' || echo "  (none)"
+                if [ -f "$SLOG" ]; then echo "ledger (last 10):"; tail -n 10 "$SLOG"; fi ;;
+            install)
+                sec_gpg
+                arg="${3:-}"; dest="${4:-}"; mode="${5:-600}"
+                [ -n "$arg" ] && [ -n "$dest" ] || { echo "usage: claude-service secret install <name-or-id> <destination-file> [mode]" >&2; exit 1; }
+                [[ "$mode" =~ ^[0-7]{3,4}$ ]] || { echo "bad mode: $mode" >&2; exit 1; }
+                f=""
+                for c in "$SDIR/$arg" "$SDIR/secret-$arg.gpg" "$SDIR/$arg.gpg"; do
+                    [ -f "$c" ] && { f="$c"; break; }
+                done
+                [ -n "$f" ] || { echo "no secret '$arg' in $SDIR (claude-service secret list)" >&2; exit 1; }
+                umask 077
+                mkdir -p "$(dirname "$dest")"
+                tmp=$(mktemp "$(dirname "$dest")/.secret-install.XXXXXX") || exit 1
+                if gpg --batch --quiet --yes --decrypt -o "$tmp" "$f" 2>/dev/null && [ -s "$tmp" ]; then
+                    chmod "$mode" "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; echo "could not write $dest" >&2; exit 1; }
+                    rm -f "$f"
+                    sec_log "$(basename "$f")" installed "$dest"
+                    echo "installed $dest (mode $mode); ciphertext $(basename "$f") deleted"
+                else
+                    rm -f "$tmp"
+                    sec_log "$(basename "$f")" failed "$dest"
+                    echo "decrypt failed: wrong key or damaged file" >&2; exit 1
+                fi ;;
+            *)
+                echo "usage: claude-service secret key | keys | import <public-key-file> | send <machine> [file] | list | install <name-or-id> <destination-file> [mode]"
+                echo "  key      create this machine's key (once) and print its public key"
+                echo "  keys     machine keys imported here"
+                echo "  send     encrypt stdin or a file to a machine; the ciphertext goes through the inbox relay"
+                echo "  list     ciphertext waiting in $SDIR and the ledger"
+                echo "  install  decrypt a received secret to a file (mode 600) and delete the ciphertext" ;;
+        esac ;;
     inbox)
         # delivery ledger, single-session ticket/watch/claim tools, and hub admin
         ST="$TARGET_DIR/state/inbox-status"

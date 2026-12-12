@@ -186,6 +186,17 @@ Notes:
 - To revoke a sender, delete its line in `authorized_keys`.
 - For the opposite direction (this machine fetching files from another one), use the same pattern there with a forced command that prints one file from a fixed directory.
 
+## Secrets between machines (2.30.0)
+
+Passwords and tokens go through the inbox relay as OpenPGP ciphertext, never as plain files that a Claude session reads.
+
+- Each machine has its own key, `<machine> secret inbox`, created once with `claude-service secret key` (needs `gpg`: `sudo apt install gpg`). The key has no passphrase and lives in the service user's `~/.gnupg`; only the public key leaves the machine.
+- Other machines import that public key with `claude-service secret import <file>` and check the fingerprint it prints.
+- `claude-service secret send <machine> [file]` encrypts stdin or a file to that machine's key and delivers it like `inbox send` (directly into the hub's `<machine>/` outbox, or by `put` through `INBOX_SEND_CMD`). The file name is `secret-<id>.gpg`.
+- The receiving watchdog moves any `*secret-*.gpg` file from `INBOX_DIR` into `INBOX_DIR/secrets/` (mode 600). No Claude session is started for it, and the ledger gets one line (`claude-service inbox status`).
+- `claude-service secret list` shows what waits. `claude-service secret install <name-or-id> <destination> [mode]` decrypts it to the destination (default mode 600) and deletes the ciphertext. Values are never printed or logged; the ledger in `~/.claude/state/secret-log` keeps the name, the action and the path.
+- Gaps: any machine that holds the public key of a receiver can send to it; the watchdog does not check senders. Keep `INBOX_SEND_CMD` and the hub's routes as narrow as possible.
+
 ## Hub of auto routing
 
 The **hub of auto routing** (also called the inbox relay) lets one machine pass files between all the others.
