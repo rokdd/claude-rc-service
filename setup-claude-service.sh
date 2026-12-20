@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.31.0"
+SCRIPT_VERSION="2.31.1"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -1279,7 +1279,6 @@ Commands handled on the topic (case-insensitive, addressed to <name>):
   /login-stop <name> [claude|agy]           Stop a waiting headless login session
   /login-status [all|<name>]                Show Claude & Antigravity auth/daemon status (no name = every machine)
   /help [all|<name>]                        Print compact command summary
-  Old forms (/<name>-login, /login-<name>, /<name>-login-status, /<name>-login-stop) still work.
 
 Usage:
   claude-ntfy-login.py                      Run streaming listener (supervised by watchdog)
@@ -1410,7 +1409,7 @@ def targets_me(spec, name):
 
 
 def parse_command(text, name):
-    # Grammar (2.31.0): the machine is always the second word. /login <machine> [claude|agy] [<code>],
+    # Grammar (2.31.0, old forms removed in 2.31.1): the machine is always the second word. /login <machine> [claude|agy] [<code>],
     # /login-stop <machine> [claude|agy], /login-status [<target>], /help [<target>].
     # Login and stop take exactly one machine (never all); status and help accept all, a list or a pattern.
     parts = text.strip().split()
@@ -1426,16 +1425,9 @@ def parse_command(text, name):
         return ("stop", rest[1:])
     if cmd == "/login-status" and (not rest or targets_me(first, name)):
         return ("status", [])
-    if cmd in ("/help", "/login-help") and (not rest or targets_me(first, name)):
+    if cmd == "/help" and (not rest or targets_me(first, name)):
         return ("help", [])
 
-    # Old forms, still accepted: /<name>-login, /login-<name>, /<name>-login-status, /login-status-<name>, ...
-    if cmd in (f"/{name}-login", f"/login-{name}"):
-        return ("login", rest)
-    if cmd in (f"/{name}-login-status", f"/login-status-{name}"):
-        return ("status", [])
-    if cmd in (f"/{name}-login-stop", f"/login-stop-{name}"):
-        return ("stop", rest)
     return None
 
 

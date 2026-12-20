@@ -337,7 +337,7 @@ When the login has run out (the Remote Control session stops with "not signed in
 | `/login-status [all\|<name>\|a,b\|u*]` | all, one, a list or a pattern | auth and daemon status; each matching machine answers for itself, plain `/login-status` = every machine |
 | `/help [all\|<name>]` | all, one, a list or a pattern | this list (plain `/help` = every machine) |
 
-Login and stop take exactly one machine and never `all`: a wildcard must not start a sign-in on several machines. Status and help take a target: `all` (or `*`), a list (`amelie,ubiter`) or a pattern (`u*`). The old forms (`/<name>-login ...`, `/login-<name> ...`, `/<name>-login-status`, `/login-status-<name>`, `/<name>-login-stop`, `/login-stop-<name>`) still work until they are removed.
+Login and stop take exactly one machine and never `all`: a wildcard must not start a sign-in on several machines. Status and help take a target: `all` (or `*`), a list (`amelie,ubiter`) or a pattern (`u*`). The old suffix forms (`/<name>-login ...`, `/login-<name> ...`, `/<name>-login-status`, `/login-status-<name>`, `/<name>-login-stop`, `/login-stop-<name>`) were removed in 2.31.1; a machine on 2.30 or older answers only those.
 
 Set `NTFY_URL`, `NTFY_TOPIC`, and `NTFY_TOKEN_FILE` (or split `NTFY_READ_TOKEN_FILE` + `NTFY_WRITE_TOKEN_FILE`) in `~/.claude/service.env` on any Linux or macOS machine. The watchdog automatically runs `~/.local/bin/claude-ntfy-login.py` (no extra daemon or systemd unit needed), pushes sign-in links automatically when a backend signs out (`AUTO_LOGIN_NOTIFY=yes`), and handles commands addressed to this machine (`<name>` = `NTFY_NAME`, falling back to `CLAUDE_NAME` / short hostname):
 
