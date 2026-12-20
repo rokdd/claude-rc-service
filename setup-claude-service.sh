@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.30.0"
+SCRIPT_VERSION="2.31.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -1274,20 +1274,18 @@ Configured via ~/.claude/service.env (or environment variables):
   NTFY_NAME              Machine prefix (default: CLAUDE_NAME or short hostname, lowercased)
 
 Commands handled on the topic (case-insensitive, addressed to <name>):
-  /<name>-login [claude|agy]                Start headless login and send OAuth link
-  /<name>-login [claude|agy] <code>         Complete sign-in and start Remote Control
-  /login <name> [claude|agy] [<code>]       Alias for /<name>-login
-  /login-<name> [claude|agy] [<code>]       Alias for /<name>-login
-  /<name>-login-status                      Show Claude & Antigravity auth/daemon status
-  /login-status [<name>]                    Show status (all machines if <name> omitted)
-  /<name>-login-stop [claude|agy]           Stop a waiting headless login session
-  /login-stop <name> [claude|agy]           Alias for /<name>-login-stop
-  /help [<name>] | /login-help [<name>]     Print compact command summary
+  /login <name> [claude|agy]                Start headless login and send OAuth link
+  /login <name> [claude|agy] <code>         Complete sign-in and start Remote Control
+  /login-stop <name> [claude|agy]           Stop a waiting headless login session
+  /login-status [all|<name>]                Show Claude & Antigravity auth/daemon status (no name = every machine)
+  /help [all|<name>]                        Print compact command summary
+  Old forms (/<name>-login, /login-<name>, /<name>-login-status, /<name>-login-stop) still work.
 
 Usage:
   claude-ntfy-login.py                      Run streaming listener (supervised by watchdog)
   claude-ntfy-login.py --notify <message>   Publish a login notification and exit
 """
+import fnmatch
 import json
 import os
 import re
@@ -1403,31 +1401,41 @@ def tmux_has(session):
         return False
 
 
+def targets_me(spec, name):
+    """Target word: all or * = every machine, a,b = a list, u* = a pattern (same rule as beat's hub)."""
+    spec = spec.lower()
+    if spec == "all":
+        spec = "*"
+    return any(fnmatch.fnmatchcase(name, p) for p in spec.split(",") if p)
+
+
 def parse_command(text, name):
+    # Grammar (2.31.0): the machine is always the second word. /login <machine> [claude|agy] [<code>],
+    # /login-stop <machine> [claude|agy], /login-status [<target>], /help [<target>].
+    # Login and stop take exactly one machine (never all); status and help accept all, a list or a pattern.
     parts = text.strip().split()
     if not parts or not parts[0].startswith("/"):
         return None
     cmd = parts[0].lower()
     rest = parts[1:]
+    first = rest[0].lower() if rest else ""
 
-    if cmd in (f"/{name}-login", f"/login-{name}"):
-        return ("login", rest)
-    if cmd == "/login" and rest and rest[0].lower() == name:
+    if cmd == "/login" and first == name:
         return ("login", rest[1:])
-
-    if cmd in (f"/{name}-login-status", f"/login-status-{name}"):
-        return ("status", [])
-    if cmd == "/login-status" and (not rest or rest[0].lower() == name):
-        return ("status", [])
-
-    if cmd in (f"/{name}-login-stop", f"/login-stop-{name}"):
-        return ("stop", rest)
-    if cmd == "/login-stop" and rest and rest[0].lower() == name:
+    if cmd == "/login-stop" and first == name:
         return ("stop", rest[1:])
-
-    if cmd in ("/help", "/login-help") and (not rest or rest[0].lower() == name):
+    if cmd == "/login-status" and (not rest or targets_me(first, name)):
+        return ("status", [])
+    if cmd in ("/help", "/login-help") and (not rest or targets_me(first, name)):
         return ("help", [])
 
+    # Old forms, still accepted: /<name>-login, /login-<name>, /<name>-login-status, /login-status-<name>, ...
+    if cmd in (f"/{name}-login", f"/login-{name}"):
+        return ("login", rest)
+    if cmd in (f"/{name}-login-status", f"/login-status-{name}"):
+        return ("status", [])
+    if cmd in (f"/{name}-login-stop", f"/login-stop-{name}"):
+        return ("stop", rest)
     return None
 
 
@@ -1527,10 +1535,10 @@ def handle_stop(cfg, args):
 def handle_help(cfg):
     n = cfg["name"]
     return (
-        f"/{n}-login [claude|agy] [<code>] - start sign-in or submit code\n"
-        f"/{n}-login-status (or /login-status) - auth & daemon status\n"
-        f"/{n}-login-stop [claude|agy] - stop waiting login\n"
-        f"(aliases: /login {n} ..., /login-status {n}, /login-stop {n})"
+        f"/login {n} [claude|agy] [<code>] - start sign-in, or send the code\n"
+        f"/login-status [all|{n}] - auth and daemon status\n"
+        f"/login-stop {n} [claude|agy] - stop a waiting sign-in\n"
+        f"/help [all|{n}] - this list (login and stop take one machine, not all)"
     )
 
 
@@ -1735,7 +1743,7 @@ default_login_hint() {   # $1 = claude|agy
         printf '%s' "$LOGIN_CODE_HINT"
     elif [ -n "${NTFY_URL:-}" ] && [ -n "${NTFY_TOPIC:-}" ]; then
         local nm; nm=$(printf '%s' "${NTFY_NAME:-${CLAUDE_NAME:-$(hostname -s)}}" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9._-')
-        printf 'Reply on ntfy with: /%s-login %s <code>' "${nm:-host}" "$1"
+        printf 'Reply on ntfy with: /login %s %s <code>' "${nm:-host}" "$1"
     elif [ "$1" = "agy" ]; then
         printf 'claude-service --agy login-code <code>'
     else
