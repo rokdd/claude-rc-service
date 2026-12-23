@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.31.1"
+SCRIPT_VERSION="2.31.2"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -460,7 +460,7 @@ agy_daemon_active() {
     if [[ "$OSTYPE" != "darwin"* ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl --user is-active antigravity-cli-daemon.service >/dev/null 2>&1 && return 0
     fi
-    [ -n "$AGY" ] && "$AGY" remote-control status 2>/dev/null | grep -qiE 'Daemon status:[[:space:]]*(active|running)'
+    [ -n "$AGY" ] && "$AGY" remote-control status 2>/dev/null | grep -qiE 'Daemon (status|state)[[:space:]]*[:=][[:space:]]*(active|running)'
 }
 
 agy_daemon_name() {
