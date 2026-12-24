@@ -150,7 +150,7 @@ def main():
             if first or old_note: continue   # first run or notification older than the baseline: only record
             if delivered >= MAX_PER_POLL:
                 print("limit of %d deliveries per poll reached, recorded only: %s#%s" % (MAX_PER_POLL, repo, num)); continue
-            if ALLOWED and who.lower() not in ALLOWED and author.lower() not in ALLOWED:
+            if ALLOWED and who.lower() not in ALLOWED:   # who = writer of this text; the issue author does not vouch for commenters
                 print("ignored %s on %s#%s: author %s not in FORGE_ALLOWED_AUTHORS" % (label, repo, num, who)); continue
             parts.append("## %s by %s (%s)\n\n%s\n" % (label, who, when or "?", text[:6000]))
         if parts:   # one file per issue and poll, so one session handles everything that is new

@@ -17,7 +17,7 @@ INBOX_SELF=${INBOX_SELF:-$(hostname -s 2>/dev/null || hostname)}   # "put <this 
 sender=${1:-}
 read -r cmd name extra <<< "${SSH_ORIGINAL_COMMAND:-}"
 dir=$INBOX_DIR
-if [[ "${name:-}" =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,30})/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$ ]]; then
+if [[ "${name:-}" =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,30})/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$ ]]; then
     target=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]}
 fi
 if [ -n "${target:-}" ] && [ "$(printf %s "$target" | tr A-Z a-z)" != "$(printf %s "$INBOX_SELF" | tr A-Z a-z)" ]; then
@@ -26,7 +26,7 @@ if [ -n "${target:-}" ] && [ "$(printf %s "$target" | tr A-Z a-z)" != "$(printf 
         echo "no route to $target" >&2; exit 4
     fi
 fi
-if [ "$cmd" != put ] || [ -n "${extra:-}" ] || ! [[ "${name:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+if [ "$cmd" != put ] || [ -n "${extra:-}" ] || ! [[ "${name:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
     echo "usage: ssh <user>@<host> put [<target>/]<name> < file" >&2
     exit 2
 fi

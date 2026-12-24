@@ -20,7 +20,7 @@ Runs **Claude Code** (`claude`), **Antigravity CLI** (`agy`), or **both in paral
 - **No startup questions:** before starting, the watchdog pre-answers Claude's one-time dialogs in `~/.claude.json` / `~/.claude/settings.json` and adds `WORK_DIR` to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`. Installing means you trust `WORK_DIR`.
 - **Inbox:** optional, other machines drop files into `~/inbox` over a write-only SSH key and the watchdog opens an inbox session on Claude, Antigravity (`agy --remote-control -i`), or both (`INBOX_BACKEND=auto|claude|antigravity|both`).
 - **Forge mentions and assignments:** optional, a bot account that is assigned or mentioned on Forgejo/Gitea gets an inbox session for it (see [Forge mentions and assignments](#forge-mentions-and-assignments)).
-- **Safe re-runs:** `settings.json`, `~/.gemini/antigravity-cli/settings.json`, and `~/.gemini/config/hooks.json` are merged, `service.env` and `session_hook.user.sh` are never overwritten, and an older `claude-rc.service` is disabled.
+- **Safe re-runs:** `settings.json`, `~/.gemini/antigravity-cli/settings.json`, and `~/.gemini/config/hooks.json` are merged (a file that is not valid JSON is left unchanged with a warning), `service.env` and `session_hook.user.sh` are never overwritten, and an older `claude-rc.service` is disabled.
 
 ## Install
 
@@ -112,7 +112,7 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `FORGE_URL` | empty | Forgejo/Gitea base URL, e.g. `https://git.example.com`. With `FORGE_TOKEN_FILE` set (and `INBOX_WATCH=yes`) the machine reacts to its bot account being assigned or mentioned, see [Forge mentions and assignments](#forge-mentions-and-assignments). Empty = off. |
 | `FORGE_TOKEN_FILE` | empty | File (`chmod 600`) with the bot account's token. Scopes: `read:notification`, `write:notification`, `write:issue`. |
 | `FORGE_USER` | empty | The bot's forge account name (what gets assigned/mentioned). Empty = asked from the API, which needs the extra token scope `read:user`. Set it. |
-| `FORGE_ALLOWED_AUTHORS` | empty | Space separated forge users. Only issues or comments from them are delivered. Empty = everybody (fine only on a fully private forge: issue text is untrusted input). |
+| `FORGE_ALLOWED_AUTHORS` | empty | Space separated forge users. Only issues or comments they wrote themselves are delivered (since 2.32.0 a comment by somebody else on their issue is not). Empty = everybody (fine only on a fully private forge: issue text is untrusted input). |
 | `FORGE_POLL_SECONDS` | `120` | Seconds between polls. |
 | `NTFY_URL` | empty | Built-in ntfy login (since 2.24.0): base URL of the ntfy server, e.g. `https://ntfy.example.com`. With `NTFY_TOPIC` set, the watchdog runs `~/.local/bin/claude-ntfy-login.py` to listen for `/login <name>` commands and send OAuth links automatically. Empty = off. |
 | `NTFY_TOPIC` | empty | ntfy topic for login commands and sign-in notifications (e.g. `infra`). Empty = off. |
@@ -165,7 +165,7 @@ The `/login` session runs out after about 30 days (Linux: renew in `tmux attach 
 
 With `INBOX_WATCH="yes"` the watchdog announces new files in `INBOX_DIR` (default `~/inbox`) to Claude (see the table above). How files get there is up to you; a safe way for other machines or other Claude sessions is a **write-only SSH key** per sender:
 
-1. Copy [`examples/inbox-put`](examples/inbox-put) to e.g. `~/bin/inbox-put` and make it executable. It only accepts `put <name>`, stores stdin as `~/inbox/<sender>-<name>` (mode 600, max 64 KiB, names `[A-Za-z0-9._-]`) and logs the delivery with `logger -t inbox-put`. Everything else is refused.
+1. Copy [`examples/inbox-put`](examples/inbox-put) to e.g. `~/bin/inbox-put` and make it executable. It only accepts `put <name>`, stores stdin as `~/inbox/<sender>-<name>` (mode 600, max 64 KiB, names `[A-Za-z0-9._-]`, max 128 characters) and logs the delivery with `logger -t inbox-put`. Everything else is refused.
 2. On the sender: `ssh-keygen -t ed25519 -N '' -C '<sender>-to-<this host>' -f ~/.ssh/<this host>_inbox`. Only the **public** key leaves that machine.
 3. On this machine, add one line per sender to `~/.ssh/authorized_keys`:
    ```
@@ -307,7 +307,7 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 - `claude-service status` (service, enabled backends, tmux/daemon state, modes, installed vs repo version, auth status, last log lines; exit code 1 when not running)
 - `claude-service backend [--claude] [--agy]` (shows or switches `USE_CLAUDE` / `USE_ANTIGRAVITY` in `service.env`)
 - `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
-- `claude-service [--claude] [--agy] update [--no-restart]` (pulls the repo, runs the installer and restarts `claude.service` about 10 s later, detached, so a session that runs it can still reply; running sessions end. `--no-restart` or `NO_RESTART=yes` skips the restart. Since 2.26.0; before, update did not restart unless `--restart` was given)
+- `claude-service [--claude] [--agy] update [--no-restart]` (pulls the repo, runs the installer and restarts `claude.service` about 10 s later, detached, so a session that runs it can still reply; running sessions end. `--no-restart` or `NO_RESTART=yes` skips the restart, on macOS too since 2.32.0. Since 2.26.0; before, update did not restart unless `--restart` was given)
 - `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
 - `claude-service inbox [status|list|all|summary|done|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
 - `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)

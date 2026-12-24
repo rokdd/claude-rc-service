@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.31.2"
+SCRIPT_VERSION="2.32.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -71,13 +71,24 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Value of a setting in service.env, read the way the watchdog reads it (the shell sources the file)
+saved_setting() { ( unset "$1"; set +e; . "$ENV_FILE" >/dev/null 2>&1; printf '%s' "${!1}" ); }
+if [ -f "$ENV_FILE" ]; then
+    # service.env is never overwritten, so its values win over the first-install defaults above (2.32.0)
+    for _k in WORK_DIR AGY_PERMISSION_MODE INBOX_DIR; do
+        if grep -q "^$_k=" "$ENV_FILE"; then printf -v "$_k" '%s' "$(saved_setting "$_k")"; fi
+    done
+    [ -n "$WORK_DIR" ] || WORK_DIR="$HOME"
+    [ -n "$INBOX_DIR" ] || INBOX_DIR="$HOME/inbox"
+fi
+
 if [ "$_flag_set" = "yes" ]; then
     USE_CLAUDE="$_flag_claude"
     USE_ANTIGRAVITY="$_flag_agy"
 elif [ -f "$ENV_FILE" ]; then
     # Preserve existing backend selection on re-runs (e.g. 'claude-service update') unless overridden by env
-    _saved_claude=$(sed -n 's/^USE_CLAUDE="\?\([^"]*\)"\?$/\1/p' "$ENV_FILE" | tail -1)
-    _saved_agy=$(sed -n 's/^USE_ANTIGRAVITY="\?\([^"]*\)"\?$/\1/p' "$ENV_FILE" | tail -1)
+    _saved_claude=$(saved_setting USE_CLAUDE)
+    _saved_agy=$(saved_setting USE_ANTIGRAVITY)
     [ -z "$_ENV_USE_CLAUDE" ] && [ -n "$_saved_claude" ] && USE_CLAUDE="$_saved_claude"
     [ -z "$_ENV_USE_ANTIGRAVITY" ] && [ -n "$_saved_agy" ] && USE_ANTIGRAVITY="$_saved_agy"
 fi
@@ -91,7 +102,7 @@ echo "Starting deployment (version $SCRIPT_VERSION, claude=$USE_CLAUDE, antigrav
 
 # 1. OS detection and prerequisites
 mkdir -p "$HOME/.local/bin" "$TARGET_DIR/logs"
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.gemini/bin:$PATH"
 
 if [[ "$OSTYPE" == "darwin"* ]]; then
     OS="mac"
@@ -170,10 +181,24 @@ if [ "$USE_CLAUDE" = "yes" ]; then
     python3 - "$TARGET_DIR/settings.json" "$TARGET_DIR/session_hook.default.sh" <<'EOF'
 import json, os, sys
 path, hook = sys.argv[1], sys.argv[2]
-try:
-    s = json.load(open(path))
-except Exception:
-    s = {}
+def load(p):   # {} for a missing or empty file; None (file left alone) when it is not a valid JSON object
+    try:
+        raw = open(p).read()
+    except FileNotFoundError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            return d
+    except ValueError:
+        pass
+    print("WARN:" + p + " is not a valid JSON object, left unchanged (fix it by hand)")
+    return None
+s = load(path)
+if s is None:
+    sys.exit(0)
 perm = s.setdefault("permissions", {})
 allow = perm.setdefault("allow", [])
 for t in ["Bash", "Read", "Edit", "Write", "WebFetch", "WebSearch",
@@ -199,12 +224,24 @@ if [ "$USE_ANTIGRAVITY" = "yes" ]; then
     python3 - "$HOME/.gemini/config/hooks.json" "$TARGET_DIR/session_hook.agy.sh" <<'EOF'
 import json, os, sys
 path, hook = sys.argv[1], sys.argv[2]
-try:
-    h = json.load(open(path))
-    if not isinstance(h, dict):
-        h = {}
-except Exception:
-    h = {}
+def load(p):   # {} for a missing or empty file; None (file left alone) when it is not a valid JSON object
+    try:
+        raw = open(p).read()
+    except FileNotFoundError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            return d
+    except ValueError:
+        pass
+    print("WARN:" + p + " is not a valid JSON object, left unchanged (fix it by hand)")
+    return None
+h = load(path)
+if h is None:
+    sys.exit(0)
 cmd = "/bin/bash " + hook
 h["claude-rc-service"] = {
     "SessionStart": [
@@ -220,12 +257,24 @@ EOF
     python3 - "$HOME/.gemini/antigravity-cli/settings.json" "$WORK_DIR" "$AGY_PERMISSION_MODE" <<'EOF'
 import json, os, sys
 path, wd, pm = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-try:
-    s = json.load(open(path))
-    if not isinstance(s, dict):
-        s = {}
-except Exception:
-    s = {}
+def load(p):   # {} for a missing or empty file; None (file left alone) when it is not a valid JSON object
+    try:
+        raw = open(p).read()
+    except FileNotFoundError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            return d
+    except ValueError:
+        pass
+    print("WARN:" + p + " is not a valid JSON object, left unchanged (fix it by hand)")
+    return None
+s = load(path)
+if s is None:
+    sys.exit(0)
 tw = s.setdefault("trustedWorkspaces", [])
 if wd not in tw:
     tw.append(wd)
@@ -328,19 +377,19 @@ add_setting CLAUDE_TOKEN_FILE "# File (chmod 600) with a long-lived token from '
 # 5. Watchdog script (written to a temp file and moved into place: a running copy keeps its old content)
 add_setting LOGIN_NOTIFY_CMD "# Sign-in without a browser (claude-service login): command run with the sign-in link in \$CLAUDE_LOGIN_MESSAGE, e.g. a push to ntfy. Empty = built-in ntfy (if NTFY_URL+NTFY_TOPIC set) or print only" ""
 add_setting LOGIN_CODE_FILE "# Sign-in code queue (claude-service login-code -): a file another program writes the code to; the watchdog pastes it into the waiting login and deletes the file. Empty = off" ""
-add_setting LOGIN_CODE_HINT "# Optional reply instructions appended to login notifications (e.g. 'Reply on ntfy with: /myhost-login <code>'). Empty = built-in ntfy hint (if NTFY_URL+NTFY_TOPIC set) or CLI hint." ""
+add_setting LOGIN_CODE_HINT "# Optional reply instructions appended to login notifications (e.g. 'Reply on ntfy with: /login myhost claude <code>'). Empty = built-in ntfy hint (if NTFY_URL+NTFY_TOPIC set) or CLI hint." ""
 add_setting AUTO_LOGIN_NOTIFY "# Automatically start headless login and send the OAuth link via LOGIN_NOTIFY_CMD or built-in ntfy when Claude or Antigravity is not signed in (yes/no)." "yes"
 add_setting LOGIN_RETRY_MINUTES "# Minimum minutes between automatic sign-in notifications per backend (prevents notification spam while signed out)." "60"
-add_setting NTFY_URL "# Built-in ntfy login (2.24.0): base URL of the ntfy server, e.g. https://ntfy.example.com. With NTFY_TOPIC set, the watchdog listens for /<name>-login commands and sends sign-in links automatically. Empty = off." "${NTFY_URL:-}"
+add_setting NTFY_URL "# Built-in ntfy login (2.24.0): base URL of the ntfy server, e.g. https://ntfy.example.com. With NTFY_TOPIC set, the watchdog listens for /login <name> commands and sends sign-in links automatically. Empty = off." "${NTFY_URL:-}"
 add_setting NTFY_TOPIC "# ntfy topic for login commands and sign-in notifications (e.g. infra). Empty = off." "${NTFY_TOPIC:-}"
 add_setting NTFY_TOKEN_FILE "# File (chmod 600) with a read+write ntfy Bearer token (used for both subscribe and publish unless overridden below). Empty = unauthenticated." "${NTFY_TOKEN_FILE:-}"
 add_setting NTFY_READ_TOKEN_FILE "# Optional read-only ntfy token file for subscribing (overrides NTFY_TOKEN_FILE on read, for split read/write token setups)." "${NTFY_READ_TOKEN_FILE:-}"
 add_setting NTFY_WRITE_TOKEN_FILE "# Optional write-only ntfy token file for publishing (overrides NTFY_TOKEN_FILE on write, for split read/write token setups)." "${NTFY_WRITE_TOKEN_FILE:-}"
-add_setting NTFY_NAME "# Machine prefix for ntfy login commands (e.g. /<name>-login, /login <name>). Empty = CLAUDE_NAME (or hostname), lowercased." "${NTFY_NAME:-}"
+add_setting NTFY_NAME "# Machine prefix for ntfy login commands (/login <name>). Empty = CLAUDE_NAME (or hostname), lowercased." "${NTFY_NAME:-}"
 add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" "${SHARED_MEMORY_DIR:-}"
 cat > "$HOME/.local/bin/claude-bootstrap.sh.new" <<'EOF'
 #!/bin/bash
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.gemini/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
 TARGET_DIR="$HOME/.claude"
 REPO_DIR="$HOME/.claude-service-repo"
 ENV_FILE="$TARGET_DIR/service.env"
@@ -406,12 +455,24 @@ agy_prepare_settings() {
               "$HOME/.gemini/config/hooks.json" "$TARGET_DIR/session_hook.agy.sh" <<'PY' || echo "Could not prepare Antigravity settings"
 import json, os, sys
 sp, wd, pm, hp, hook = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
-try:
-    s = json.load(open(sp))
-    if not isinstance(s, dict):
-        s = {}
-except Exception:
-    s = {}
+def load(p):   # {} for a missing or empty file; None (file left alone) when it is not a valid JSON object
+    try:
+        raw = open(p).read()
+    except FileNotFoundError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            return d
+    except ValueError:
+        pass
+    print("WARN:" + p + " is not a valid JSON object, left unchanged (fix it by hand)")
+    return None
+s = load(sp)
+bad = s is None
+s = s or {}
 changed = []
 tw = s.setdefault("trustedWorkspaces", [])
 if wd not in tw:
@@ -430,7 +491,7 @@ elif pm == "acceptEdits":
     if s.get("agentMode") != "accept-edits":
         s["agentMode"] = "accept-edits"
         changed.append("agentMode")
-if changed:
+if changed and not bad:
     tmp = sp + ".tmp"
     with open(tmp, "w") as f:
         json.dump(s, f, indent=2)
@@ -438,15 +499,10 @@ if changed:
     os.replace(tmp, sp)
     print("Antigravity settings updated for " + wd + ": " + ", ".join(changed))
 if os.path.exists(hook):
-    try:
-        h = json.load(open(hp))
-        if not isinstance(h, dict):
-            h = {}
-    except Exception:
-        h = {}
+    h = load(hp)
     cmd = "/bin/bash " + hook
     want = {"SessionStart": [{"type": "command", "command": cmd, "timeout": 30}]}
-    if h.get("claude-rc-service") != want:
+    if h is not None and h.get("claude-rc-service") != want:
         h["claude-rc-service"] = want
         tmp = hp + ".tmp"
         with open(tmp, "w") as f:
@@ -642,7 +698,7 @@ inbox_relay() {
         for f in "$d"/*; do
             [ -f "$f" ] || continue
             n=$(basename "$f")
-            [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+            [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
             m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
             [ $(( $(date +%s) - m )) -ge 3 ] || continue
             [ $(( cnt += 1 )) -le 20 ] || break
@@ -719,7 +775,7 @@ inbox_check() {
     for f in "$INBOX_DIR"/*; do
         [ -f "$f" ] || continue
         n=$(basename "$f")
-        [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+        [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
         m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
         [ $(( $(date +%s) - m )) -ge 5 ] || continue          # still being written, next round
         [[ "$n" =~ (^|-)secret-[A-Za-z0-9._-]+\.gpg$ ]] && continue   # 2.30.0: secrets never start a session (secret_check moves them)
@@ -1182,9 +1238,10 @@ PY2
                     sleep 5
                 fi
             else
-                # server mode: native headless daemon ('agy remote-control start --name ...')
+                # server mode: native headless daemon ('agy remote-control start --name ...'). A name is applied once per watchdog run:
+                # if agy stores it in another spelling, comparing again would restart the daemon at every check.
                 cur_agy_name=$(agy_daemon_name)
-                if ! agy_daemon_active || { [ -n "$eff_agy_name" ] && [ "$cur_agy_name" != "$eff_agy_name" ]; }; then
+                if ! agy_daemon_active || { [ -n "$eff_agy_name" ] && [ "$cur_agy_name" != "$eff_agy_name" ] && [ "$agy_running_name" != "$eff_agy_name" ]; }; then
                     echo "[$(date)] Antigravity remote-control daemon inactive or renamed ('$cur_agy_name' -> '$eff_agy_name'), starting"
                     agy_prepare_settings
                     agy_out=""
@@ -1663,10 +1720,11 @@ cat > "$HOME/.local/bin/claude-service.new" <<'EOF'
 #!/bin/bash
 # Control the Claude / Antigravity background service:
 #   claude-service [--claude] [--agy] status|backend|update|name|login|login-code|login-status|login-stop|inbox|restart|logs|attach|version
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.gemini/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
 TARGET_DIR="$HOME/.claude"
 REPO_DIR="$HOME/.claude-service-repo"
 LOG="$TARGET_DIR/logs/daemon.log"
+ENV_FILE="$TARGET_DIR/service.env"
 SESSION="claude-service"
 AGY_SESSION="agy-service"
 USE_CLAUDE="yes"
@@ -1752,6 +1810,18 @@ restart_service() {
     if [[ "$OSTYPE" == "darwin"* ]]; then launchctl kickstart -k "gui/$(id -u)/com.anthropic.claude"
     else systemctl --user restart claude.service; fi
 }
+full_restart() {   # $1 = delay in seconds. Ends the tmux sessions too, so new settings apply. systemd does that by itself; launchd leaves
+    # them running, so on macOS they are closed first. Detached, because the caller may run inside one of these sessions.
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        nohup sh -c "sleep ${1:-0}; tmux kill-session -t '=$SESSION'; tmux kill-session -t '=$AGY_SESSION'; launchctl kickstart -k gui/$(id -u)/com.anthropic.claude" >/dev/null 2>&1 &
+    elif [ "${1:-0}" = 0 ]; then
+        systemctl --user restart claude.service
+    elif command -v systemd-run >/dev/null; then
+        systemd-run --user --quiet --collect --on-active="$1" systemctl --user restart claude.service
+    else
+        nohup sh -c "sleep $1; systemctl --user restart claude.service" >/dev/null 2>&1 &
+    fi
+}
 
 case "${1:-status}" in
     status)
@@ -1804,7 +1874,7 @@ case "${1:-status}" in
                     *claude-ntfy-login.py*) ntfy_st="active (pid $npid)" ;;
                 esac
             fi
-            echo "ntfy login: $ntfy_st (topic $NTFY_TOPIC, /${ntfy_nm}-login)"
+            echo "ntfy login: $ntfy_st (topic $NTFY_TOPIC, /login ${ntfy_nm})"
         fi
         if [ -f "$TARGET_DIR/state/inbox-claim" ]; then
             IFS='|' read -r _cpid _cexp _cwin _clbl < "$TARGET_DIR/state/inbox-claim" 2>/dev/null || true
@@ -1864,13 +1934,7 @@ case "${1:-status}" in
         [ "$_opt_agy" = "yes" ] && inst_args+=("--agy")
         NO_RESTART=yes bash "$REPO_DIR/setup-claude-service.sh" "${inst_args[@]}" || exit 1
         if [ "$do_restart" = "yes" ]; then
-            if [[ "$OSTYPE" == "darwin"* ]]; then
-                nohup sh -c "sleep 10; launchctl kickstart -k gui/$(id -u)/com.anthropic.claude" >/dev/null 2>&1 &
-            elif command -v systemd-run >/dev/null; then
-                systemd-run --user --quiet --collect --on-active=10 systemctl --user restart claude.service
-            else
-                nohup sh -c 'sleep 10; systemctl --user restart claude.service' >/dev/null 2>&1 &
-            fi
+            full_restart 10
             echo "claude.service restarts in ~10 s (running sessions end; use --no-restart to skip)."
         else echo "Not restarted: the new watchdog runs after 'claude-service restart'."; fi ;;
     token)
@@ -2165,7 +2229,7 @@ case "${1:-status}" in
         inbox_me() { printf '%s' "${INBOX_ME:-${CLAUDE_NAME:-$(hostname -s)}}"; }
         inbox_deliver() {   # $1 = target, $2 = name, stdin = content
             local t0="$1" nm="$2" tmp scmd i
-            [[ "$t0" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,30}$ && "$nm" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || {
+            [[ "$t0" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,30}$ && "$nm" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || {
                 echo "invalid target '$t0' or file name '$nm'" >&2; return 1
             }
             if [ -d "$IDIR/$t0" ]; then
@@ -2247,7 +2311,7 @@ case "${1:-status}" in
                                 for f in "$IDIR"/*; do
                                     [ -f "$f" ] || continue
                                     n=$(basename "$f")
-                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
                                     m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
                                     [ $(( now - m )) -ge 2 ] || continue
                                     sig="$n $m"
@@ -2282,7 +2346,7 @@ case "${1:-status}" in
                 shift 2; [ $# -ge 1 ] || { echo "Usage: claude-service inbox done <file> [file...] [\"outcome\"]"; exit 1; }
                 args=("$@"); note=""
                 last="${args[$((${#args[@]}-1))]}"
-                if [ ${#args[@]} -gt 1 ] && ! [[ "$last" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && -f "$IDIR/$last" ]]; then note="$last"; unset 'args[$((${#args[@]}-1))]'; fi
+                if [ ${#args[@]} -gt 1 ] && ! [[ "$last" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ && -f "$IDIR/$last" ]]; then note="$last"; unset 'args[$((${#args[@]}-1))]'; fi
                 mkdir -p "$TARGET_DIR/state"
                 for f in "${args[@]}"; do printf '%s\t%s\tdone\t\t%s\n' "$(date +%s)" "$f" "$(echo "$note" | tr '\t\n' '  ' | cut -c1-200)" >> "$ST"; echo "marked done: $f"; done
                 # Refresh active claim grace lease so a single-session handler stays claimed while working through files
@@ -2506,7 +2570,7 @@ case "${1:-status}" in
                                 for f in "$IDIR"/*; do
                                     [ -f "$f" ] || continue
                                     n=$(basename "$f")
-                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
                                     m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
                                     echo "$n $m" >> "$SEEN"
                                 done
@@ -2514,7 +2578,7 @@ case "${1:-status}" in
                                 for f in "$IDIR"/*; do
                                     [ -f "$f" ] || continue
                                     n=$(basename "$f")
-                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+                                    [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
                                     m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
                                     [ $(( now - m )) -ge 3 ] || continue
                                     sig="$n $m"
@@ -2663,10 +2727,11 @@ $b $a"
             tmux kill-session -t "$SESSION" 2>/dev/null || true
             echo "stopped $SESSION (watchdog restarts it within a minute)"
         else
-            restart_service && echo "restarted service (running tmux session ends and is continued)"
             if [ "$USE_ANTIGRAVITY" = "yes" ] && [ "$EFF_AGY_MODE" = "server" ] && command -v agy >/dev/null 2>&1; then
                 agy remote-control start --name "$EFF_AGY_NAME" || true
             fi
+            echo "restarting the service (running tmux sessions end)"
+            full_restart 0
         fi ;;
     logs)
         lines="${2:-50}"
@@ -2706,6 +2771,22 @@ import json, os, sys
 target, gemini, workdir, shared_mem = sys.argv[1], sys.argv[2], os.path.realpath(sys.argv[3]), sys.argv[4]
 cfg = os.path.join(gemini, "config")
 os.makedirs(cfg, exist_ok=True)
+
+def load(p):   # {} for a missing or empty file; None (file left alone) when it is not a valid JSON object
+    try:
+        raw = open(p).read()
+    except FileNotFoundError:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict):
+            return d
+    except ValueError:
+        pass
+    print("WARN:" + p + " is not a valid JSON object, left unchanged (fix it by hand)")
+    return None
 
 def link_file(src, dst, rel=False):
     if os.path.exists(src) and os.path.exists(dst) and os.path.realpath(src) == os.path.realpath(dst):
@@ -2749,12 +2830,9 @@ def sync_md_files(dir_a, dir_b):
         link_file(os.path.join(dir_a, name), os.path.join(dir_b, name))
 
 def add_manifest_entry(manifest_path, dir_path):
-    try:
-        m = json.load(open(manifest_path))
-        if not isinstance(m, dict):
-            m = {}
-    except Exception:
-        m = {}
+    m = load(manifest_path)
+    if m is None:
+        return
     entries = m.setdefault("entries", [])
     if not any(isinstance(e, dict) and e.get("path") == dir_path for e in entries):
         entries.append({"path": dir_path})
@@ -2816,7 +2894,24 @@ EOF
 chmod +x "$HOME/.local/bin/claude-service.new"
 mv -f "$HOME/.local/bin/claude-service.new" "$HOME/.local/bin/claude-service"
 ln -sf "$HOME/.local/bin/claude-service" "$HOME/.local/bin/agy-service"
-mkdir -p "$TARGET_DIR/state"; echo "$SCRIPT_VERSION" > "$TARGET_DIR/state/installed-version"
+mkdir -p "$TARGET_DIR/state"
+# 2.32.0: names of 65-160 characters are watched too (before, they were skipped silently). Files that already lie there are
+# recorded once as known, so an update does not open sessions for old files; the names are printed to check by hand.
+if [ ! -e "$TARGET_DIR/state/inbox-longnames" ]; then
+    if [ -f "$TARGET_DIR/state/inbox-seen" ]; then
+        for f in "$INBOX_DIR"/*; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f")
+            [ "${#n}" -gt 64 ] && [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
+            m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
+            grep -qxF "$n $m" "$TARGET_DIR/state/inbox-seen" && continue
+            echo "$n $m" >> "$TARGET_DIR/state/inbox-seen"
+            echo "inbox: $n was never announced (long name), check it by hand"
+        done
+    fi
+    : > "$TARGET_DIR/state/inbox-longnames"
+fi
+echo "$SCRIPT_VERSION" > "$TARGET_DIR/state/installed-version"
 "$HOME/.local/bin/claude-service" sync-links || true
 
 # Make ~/.local/bin findable in new shells (macOS zsh does not have it), once
@@ -2836,6 +2931,7 @@ fi
 # 6. Autostart
 if [ "$OS" == "mac" ]; then
     PLIST="$HOME/Library/LaunchAgents/com.anthropic.claude.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
     cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2848,8 +2944,17 @@ if [ "$OS" == "mac" ]; then
 </dict>
 </plist>
 EOF
-    launchctl unload "$PLIST" 2>/dev/null || true
-    launchctl load "$PLIST"
+    if ! launchctl list com.anthropic.claude >/dev/null 2>&1; then
+        launchctl load "$PLIST"
+    elif [ "${NO_RESTART:-}" = "yes" ]; then
+        echo "NO_RESTART=yes: com.anthropic.claude not restarted"
+    else
+        launchctl unload "$PLIST" 2>/dev/null || true
+        launchctl load "$PLIST"
+        # launchd leaves the tmux sessions running: end them, the new watchdog starts them again with the current settings
+        tmux kill-session -t "=claude-service" 2>/dev/null || true
+        tmux kill-session -t "=agy-service" 2>/dev/null || true
+    fi
 else
     SYSTEMD_DIR="$HOME/.config/systemd/user"
     mkdir -p "$SYSTEMD_DIR"
