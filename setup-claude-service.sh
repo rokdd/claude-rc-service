@@ -2237,6 +2237,11 @@ case "${1:-status}" in
                 cat > "$tmp" && chmod 640 "$tmp" && mv -f "$tmp" "$IDIR/$t0/$nm" || { rm -f "$tmp"; return 1; }
                 return 0
             elif [ -n "${INBOX_SEND_CMD:-}" ]; then
+                # the hub's put accepts names of at most INBOX_HUB_NAME_MAX characters (31 on beat); longer ones are refused with a bare usage line
+                if [ "${#nm}" -gt "${INBOX_HUB_NAME_MAX:-31}" ]; then
+                    echo "name '$nm' is ${#nm} characters; the hub accepts at most ${INBOX_HUB_NAME_MAX:-31}. Use a shorter name (e.g. amelie-limits-closed-day)." >&2
+                    return 1
+                fi
                 read -ra scmd <<< "$INBOX_SEND_CMD"
                 for i in "${!scmd[@]}"; do
                     case "${scmd[$i]}" in
