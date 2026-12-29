@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.32.0"
+SCRIPT_VERSION="2.32.1"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -2256,6 +2256,15 @@ case "${1:-status}" in
                 return 1
             fi
         }
+        inbox_body() {   # $1 = file ("" = stdin): copies the text to $BODY; refuses a missing file and a text without content
+            if [ -n "$1" ] && { [ -d "$1" ] || [ ! -r "$1" ]; }; then echo "cannot read file: $1 (nothing sent)" >&2; return 1; fi
+            BODY=$(mktemp) || return 1
+            trap 'rm -f "$BODY"' EXIT
+            if [ -n "$1" ]; then cat "$1" > "$BODY" || return 1; else cat > "$BODY" || return 1; fi
+            LC_ALL=C grep -q '[^[:space:]]' "$BODY" && return 0
+            echo "empty text, nothing sent: ${1:-stdin} has no content. Pass the text on stdin or with --file <path>." >&2
+            return 1
+        }
         tk_state() { awk -F'\t' -v t="$1" '$2==t{l=$0} END{print l}' "$TK" 2>/dev/null; }
         tk_log() { mkdir -p "$TARGET_DIR/state"; printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" "$3" "$4" >> "$TK"; }
         tk_win() { [ -n "${TMUX_PANE:-}" ] && tmux display -p -t "$TMUX_PANE" '#W' 2>/dev/null || true; }
@@ -2423,8 +2432,8 @@ case "${1:-status}" in
                 done
                 t0="${pos[0]:-}"; nm="${pos[1]:-}"; [ -z "$bfile" ] && [ ${#pos[@]} -ge 3 ] && bfile="${pos[2]}"
                 [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox send <target> <name> [file|--file path]   (text from file or stdin)"; exit 1; }
-                if [ -n "$bfile" ]; then inbox_deliver "$t0" "$nm" < "$bfile" || exit 1
-                else inbox_deliver "$t0" "$nm" || exit 1; fi
+                inbox_body "$bfile" || exit 1
+                inbox_deliver "$t0" "$nm" < "$BODY" || exit 1
                 echo "sent $t0/$nm" ;;
             ticket)
                 [ -n "${3:-}" ] || { echo "Usage: claude-service inbox ticket <what it is about>   (prints the ticket id and the header lines to put on top of your note)"; exit 1; }
@@ -2443,16 +2452,17 @@ case "${1:-status}" in
                 done
                 t0="${pos[0]:-}"; nm="${pos[1]:-}"; [ -z "$bfile" ] && [ ${#pos[@]} -ge 3 ] && bfile="${pos[2]}"
                 [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox ask <target> <name> [file] [--ticket <id>] [--wait [minutes]]   (works on hub and spokes; text from file or stdin)"; exit 1; }
+                inbox_body "$bfile" || exit 1
                 if [ -n "$tid" ]; then
                     [[ "$tid" =~ ^[a-z0-9]{8}$ ]] || { echo "invalid ticket id '$tid' (expected 8 lowercase letters/digits)" >&2; exit 1; }
                     t="$tid"
                     rname="$nm"; [[ "$rname" == *"re-$t"* ]] || rname="re-$t-$nm"
-                    { echo "In-Reply-To: $t"; tk_header "$t"; echo; if [ -n "$bfile" ]; then cat "$bfile"; else cat; fi; } | inbox_deliver "$t0" "$rname" || exit 1
+                    { echo "In-Reply-To: $t"; tk_header "$t"; echo; cat "$BODY"; } | inbox_deliver "$t0" "$rname" || exit 1
                     tk_log "$t" asked "$(tk_win)" "$t0/$rname"
                 else
                     t=$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 8)
                     rname="$nm"
-                    { tk_header "$t"; echo; if [ -n "$bfile" ]; then cat "$bfile"; else cat; fi; } | inbox_deliver "$t0" "$rname" || exit 1
+                    { tk_header "$t"; echo; cat "$BODY"; } | inbox_deliver "$t0" "$rname" || exit 1
                     tk_log "$t" asked "$(tk_win)" "$t0/$rname"
                 fi
                 if [ "$do_wait" = yes ]; then
@@ -2494,6 +2504,7 @@ case "${1:-status}" in
                     fi
                 fi
                 [ -n "$target" ] || { echo "could not determine reply target (pass --to <target>)" >&2; exit 1; }
+                inbox_body "$bfile" || exit 1
                 if [ "$do_wait" = yes ] && [ -z "$t" ]; then
                     t=$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 8)
                 fi
@@ -2512,7 +2523,7 @@ case "${1:-status}" in
                         if [ "$do_wait" = yes ]; then tk_header "$t"; fi
                         echo
                     fi
-                    if [ -n "$bfile" ]; then cat "$bfile"; else cat; fi
+                    cat "$BODY"
                 } | inbox_deliver "$target" "$rname" || exit 1
                 if [ "$do_wait" = yes ]; then
                     tk_log "$t" asked "$(tk_win)" "$target/$rname"

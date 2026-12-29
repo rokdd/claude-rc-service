@@ -286,7 +286,7 @@ Configure `INBOX_SEND_CMD="ssh -i ~/.ssh/<hub>_inbox <user>@<hub>"` in `~/.claud
    ```bash
    claude-service inbox reply <inbox-file> < answer.md
    ```
-   `inbox reply` reads `Ticket:` / `In-Reply-To:` and `Asked-by:` (or the `<sender>-` prefix) from the incoming file, names the outgoing file `re-<ticket>-reply-HHMMSS.md`, prepends `In-Reply-To: <ticket>`, and delivers it.
+   `inbox reply` reads `Ticket:` / `In-Reply-To:` and `Asked-by:` (or the `<sender>-` prefix) from the incoming file, names the outgoing file `re-<ticket>-reply-HHMMSS.md`, prepends `In-Reply-To: <ticket>`, and delivers it. Since 2.32.1 `inbox send`, `ask` and `reply` refuse an empty text or an unreadable file with an error (before, an empty message was sent); pass the text on stdin or with `--file <path>`.
 3. **Multi-turn threads in the same sessions**: pass `--wait` on `inbox reply` (or `--ticket <id> --wait` on `inbox ask`) to keep the back-and-forth on the same ticket ID without opening new sessions on either side.
 4. **Plain one-way send** (no ticket): `claude-service inbox send <target> <name> [file]`.
 5. **Fallbacks**: an answer to an unknown/expired ticket, or an answer nobody picked up for 10 minutes (asking session gone), falls back to opening a normal inbox session. A session with an open ticket is not archived by the idle timer for `INBOX_ASK_HOURS` (default 48).
