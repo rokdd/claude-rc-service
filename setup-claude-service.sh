@@ -1963,7 +1963,7 @@ restart_service() {
     if [[ "$OSTYPE" == "darwin"* ]]; then launchctl kickstart -k "gui/$(id -u)/com.anthropic.claude"
     else systemctl --user restart claude.service; fi
 }
-# Restart when idle (2.34.0): a restart ends every Remote Control session of this machine, they cannot be reopened. So an update waits
+# Restart when idle (2.34.0): a restart ends every Remote Control session of this machine and those chats cannot go on in the app. So an update waits
 # until no session is working and none was used in the last RESTART_IDLE_MINUTES, at the latest until RESTART_LATEST.
 RESTART_PENDING="$TARGET_DIR/state/restart-pending"   # "<pid> <deadline epoch>" of the waiting process
 sessions_in_use() {   # prints one line per session in use; nothing = a restart disturbs nobody. When in doubt a session counts as in use.
