@@ -108,6 +108,8 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `INBOX_OPEN_SESSIONS` | `yes` | `yes` = watchdog opens a new session for unclaimed incoming files; `no` = never auto-open sessions (sessions receive files via `claude-service inbox watch`). |
 | `INBOX_CLAIM_MINUTES` | `120` | Default lease duration in minutes for `claude-service inbox claim`. |
 | `INBOX_CLAIM_GRACE_MINUTES` | `10` | Grace lease in minutes after `claude-service inbox watch` returns files (and on `inbox done`), so new files arriving while the session handles work stay queued for that same session. |
+| `RESTART_IDLE_MINUTES` | `30` | Restart after an update (since 2.34.0): wait until no session is working and none was used in the last N minutes. |
+| `RESTART_LATEST` | `04:30` | Restart after an update at this local time at the latest, also with sessions in use (a machine that sleeps then restarts it after waking up). |
 | `NET_FALLBACK_CMD` | `/usr/local/sbin/net-fallback` | When `api.anthropic.com` is unreachable the watchdog runs `<this> ensure` first. `net-fallback` (a small tool from host-autoupdate, any script with an `ensure` command works) then brings up a known Wi-Fi if the wired LAN has no internet, and turns it off again when the LAN is back. Needs passwordless `sudo` for that command (it re-runs itself with `sudo -n`). Empty or file missing = off. |
 | `FORGE_URL` | empty | Forgejo/Gitea base URL, e.g. `https://git.example.com`. With `FORGE_TOKEN_FILE` set (and `INBOX_WATCH=yes`) the machine reacts to its bot account being assigned or mentioned, see [Forge mentions and assignments](#forge-mentions-and-assignments). Empty = off. |
 | `FORGE_TOKEN_FILE` | empty | File (`chmod 600`) with the bot account's token. Scopes: `read:notification`, `write:notification`, `write:issue`. |
@@ -343,10 +345,10 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 - `claude-service status` (service, enabled backends, tmux/daemon state, modes, installed vs repo version, auth status, last log lines; exit code 1 when not running)
 - `claude-service backend [--claude] [--agy]` (shows or switches `USE_CLAUDE` / `USE_ANTIGRAVITY` in `service.env`)
 - `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
-- `claude-service [--claude] [--agy] update [--no-restart]` (pulls the repo, runs the installer and restarts `claude.service` about 10 s later, detached, so a session that runs it can still reply; running sessions end. `--no-restart` or `NO_RESTART=yes` skips the restart, on macOS too since 2.32.0. Since 2.26.0; before, update did not restart unless `--restart` was given)
+- `claude-service [--claude] [--agy] update [--now|--no-restart]` (pulls the repo, runs the installer and restarts `claude.service`. A restart ends all Remote Control sessions of the machine and they cannot be reopened, so since 2.34.0 it waits until no session is working and none was used in the last `RESTART_IDLE_MINUTES`, at `RESTART_LATEST` at the latest; `claude-service status` shows a waiting restart. `--now` restarts after about 10 s, `--no-restart` or `NO_RESTART=yes` skips the restart)
 - `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
 - `claude-service inbox [status|list|all|summary|done|services|service add|service remove|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
-- `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)
+- `claude-service [--claude] [--agy] restart [--when-idle]` (restarts the service or just one backend at once; `--when-idle` waits like `update`)
 - `claude-service [--agy] logs [lines]` (tails `daemon.log`, or Antigravity daemon/debug logs with `--agy` / `agy-service logs`)
 - `claude-service attach [claude|agy]` (attaches to `claude-service` or `agy-service` tmux session)
 - `claude-service [--claude] [--agy] version`

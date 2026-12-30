@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.33.0"
+SCRIPT_VERSION="2.34.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -386,6 +386,8 @@ add_setting NTFY_TOKEN_FILE "# File (chmod 600) with a read+write ntfy Bearer to
 add_setting NTFY_READ_TOKEN_FILE "# Optional read-only ntfy token file for subscribing (overrides NTFY_TOKEN_FILE on read, for split read/write token setups)." "${NTFY_READ_TOKEN_FILE:-}"
 add_setting NTFY_WRITE_TOKEN_FILE "# Optional write-only ntfy token file for publishing (overrides NTFY_TOKEN_FILE on write, for split read/write token setups)." "${NTFY_WRITE_TOKEN_FILE:-}"
 add_setting NTFY_NAME "# Machine prefix for ntfy login commands (/login <name>). Empty = CLAUDE_NAME (or hostname), lowercased." "${NTFY_NAME:-}"
+add_setting RESTART_IDLE_MINUTES "# Restart after an update (2.34.0): wait until no session is working and none was used in the last N minutes" "30"
+add_setting RESTART_LATEST "# Restart after an update (2.34.0): restart at this local time (HH:MM) at the latest, also with sessions in use" "04:30"
 add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" "${SHARED_MEMORY_DIR:-}"
 # Inbox services (2.33.0): helpers shared by the watchdog and claude-service
 cat > "$TARGET_DIR/inbox-services.sh.new" <<'EOF'
@@ -1961,8 +1963,84 @@ restart_service() {
     if [[ "$OSTYPE" == "darwin"* ]]; then launchctl kickstart -k "gui/$(id -u)/com.anthropic.claude"
     else systemctl --user restart claude.service; fi
 }
+# Restart when idle (2.34.0): a restart ends every Remote Control session of this machine, they cannot be reopened. So an update waits
+# until no session is working and none was used in the last RESTART_IDLE_MINUTES, at the latest until RESTART_LATEST.
+RESTART_PENDING="$TARGET_DIR/state/restart-pending"   # "<pid> <deadline epoch>" of the waiting process
+sessions_in_use() {   # prints one line per session in use; nothing = a restart disturbs nobody. When in doubt a session counts as in use.
+    command -v tmux >/dev/null && command -v python3 >/dev/null || { echo "unknown (tmux or python3 not found)"; return; }
+    local min="${RESTART_IDLE_MINUTES:-30}" now panes; [[ "$min" =~ ^[0-9]+$ ]] || min=30; now=$(date +%s)
+    # Antigravity windows have no status file: the last output in the window counts
+    tmux list-windows -t "=$AGY_SESSION" -F '#{window_activity} #{window_name}' 2>/dev/null | while read -r act win; do
+        [ $((now - act)) -lt $((min * 60)) ] && echo "Antigravity window $win"
+    done
+    panes=$(tmux list-panes -s -t "=$SESSION" -F '#{pane_pid}' 2>/dev/null | tr '\n' ' ')
+    [ -n "$panes" ] || return 0
+    python3 -I - "$TARGET_DIR/sessions" "$min" $panes <<'PY' || echo "unknown (check failed)"
+import json, os, re, subprocess, sys, time
+folder, limit, panes = sys.argv[1], int(sys.argv[2]) * 60, {int(p) for p in sys.argv[3:]}
+procs, kids = {}, {}
+for line in subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "args="], capture_output=True, text=True, errors="replace", check=True).stdout.splitlines():
+    f = line.split(None, 2)
+    if len(f) == 3:
+        procs[int(f[0])] = f[2]; kids.setdefault(int(f[1]), []).append(int(f[0]))
+todo, ours = list(panes), set()
+while todo:
+    p = todo.pop()
+    if p not in ours:
+        ours.add(p); todo += kids.get(p, [])
+known = {}
+for pid in ours:
+    try: known[pid] = json.load(open(os.path.join(folder, "%d.json" % pid)))
+    except (OSError, ValueError): pass
+for pid in sorted(ours):
+    d = known.get(pid)
+    if d is None:
+        if "--sdk-url" in procs.get(pid, "").split(): print("session with unknown state (pid %d)" % pid)
+        continue
+    name = d.get("bridgeSessionId") or d.get("name") or "pid %d" % pid
+    last = max([d.get(k) or 0 for k in ("statusUpdatedAt", "promptedAt", "startedAt")]) / 1000
+    shell = any(re.match(r"\S*/?-?(ba|z|da)?sh( |$)", procs.get(k, "")) for k in kids.get(pid, []))
+    if d.get("status") == "busy": print("%s: working" % name)
+    elif shell: print("%s: a command is running" % name)
+    elif time.time() - last < limit: print("%s: used %d min ago" % (name, (time.time() - last) / 60))
+PY
+}
+latest_restart() {   # epoch of the next RESTART_LATEST (local time)
+    local t="${RESTART_LATEST:-04:30}" h m s d; [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || t=04:30
+    read -r h m s < <(date '+%H %M %S')
+    d=$(( (10#${t%:*} * 60 + 10#${t#*:}) * 60 - (10#$h * 60 + 10#$m) * 60 - 10#$s )); [ "$d" -gt 0 ] || d=$((d + 86400))
+    echo $(( $(date +%s) + d ))
+}
+restart_waiting() {   # is a restart waiting?
+    local p; read -r p _ 2>/dev/null < "$RESTART_PENDING" || return 1
+    [ -n "$p" ] && ps -o args= -p "$p" 2>/dev/null | grep -q 'restart-wait'
+}
+restart_when_idle() {   # starts the waiting process outside of claude.service, which it restarts later
+    if restart_waiting; then echo "A restart is already waiting."; return; fi
+    mkdir -p "$TARGET_DIR/state" "$TARGET_DIR/logs"; rm -f "$RESTART_PENDING"
+    if [[ "$OSTYPE" != "darwin"* ]] && command -v systemd-run >/dev/null; then
+        systemd-run --user --quiet --collect --unit=claude-restart-when-idle "$HOME/.local/bin/claude-service" restart-wait || return 1
+    else nohup "$HOME/.local/bin/claude-service" restart-wait >/dev/null 2>&1 & fi
+    echo "claude.service restarts when no session was used for ${RESTART_IDLE_MINUTES:-30} min, at ${RESTART_LATEST:-04:30} at the latest. Now: claude-service restart"
+}
+restart_wait() {
+    local end use log="$TARGET_DIR/logs/daemon.log"; end=$(latest_restart)
+    echo "$$ $end" > "$RESTART_PENDING"; echo "[$(date)] Restart waits until no session is in use" >> "$log"
+    sleep "${RESTART_WAIT_STEP:-60}"
+    while :; do
+        read -r use _ 2>/dev/null < "$RESTART_PENDING" || use=""
+        [ "$use" = "$$" ] || exit 0   # restarted by hand meanwhile, or replaced
+        use=$(sessions_in_use)
+        [ -n "$use" ] && [ "$(date +%s)" -lt "$end" ] || break
+        sleep "${RESTART_WAIT_STEP:-60}"
+    done
+    if [ -n "$use" ]; then echo "[$(date)] Restart at the latest time, still in use: $(printf '%s' "$use" | tr '\n' ';')" >> "$log"
+    else echo "[$(date)] No session in use, restarting" >> "$log"; fi
+    full_restart 0
+}
 full_restart() {   # $1 = delay in seconds. Ends the tmux sessions too, so new settings apply. systemd does that by itself; launchd leaves
     # them running, so on macOS they are closed first. Detached, because the caller may run inside one of these sessions.
+    rm -f "$RESTART_PENDING"
     if [[ "$OSTYPE" == "darwin"* ]]; then
         nohup sh -c "sleep ${1:-0}; tmux kill-session -t '=$SESSION'; tmux kill-session -t '=$AGY_SESSION'; launchctl kickstart -k gui/$(id -u)/com.anthropic.claude" >/dev/null 2>&1 &
     elif [ "${1:-0}" = 0 ]; then
@@ -1977,6 +2055,10 @@ full_restart() {   # $1 = delay in seconds. Ends the tmux sessions too, so new s
 case "${1:-status}" in
     status)
         echo "service:    $(unit_active)"
+        if restart_waiting; then
+            echo "restart:    waiting until no session is in use, at ${RESTART_LATEST:-04:30} at the latest"
+            sessions_in_use | sed 's/^/  in use:   /'
+        fi
         echo "backends:   claude=${USE_CLAUDE:-yes}, antigravity=${USE_ANTIGRAVITY:-no} (inbox: ${INBOX_BACKEND:-auto})"
         if want_claude; then
             if command -v tmux >/dev/null && tmux has-session -t "$SESSION" 2>/dev/null; then echo "claude tmux: session $SESSION is running"
@@ -2065,18 +2147,19 @@ case "${1:-status}" in
         flags_hint=""; [ "$b_claude" = "yes" ] && flags_hint="$flags_hint --claude"; [ "$b_agy" = "yes" ] && flags_hint="$flags_hint --agy"
         echo "Backend set (claude=$b_claude, agy=$b_agy). The watchdog picks this up within a minute (or run 'setup-claude-service.sh$flags_hint' to install missing binaries/hooks)." ;;
     update)
-        # fetch the newest repo, run its installer; the service is restarted only with --restart (it ends the running session)
+        # fetch the newest repo, run its installer, then restart
         [ -d "$REPO_DIR/.git" ] || { echo "No $REPO_DIR: run the installer once first"; exit 1; }
         old=$(repo_version)
         git -C "$REPO_DIR" pull --ff-only 2>/dev/null || { git -C "$REPO_DIR" fetch origin && git -C "$REPO_DIR" reset --hard "origin/$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD)"; } || exit 1
         echo "repo: $old -> $(repo_version)"
         shift
-        # Default: restart, so the new watchdog runs at once. The restart is detached and delayed (~10 s), so a session
-        # that runs this command can still finish its reply. --no-restart (or NO_RESTART=yes) skips it.
+        # Default: restart as soon as no session is in use (restart_when_idle). --now restarts after ~10 s (detached, so a session
+        # that runs this command can still finish its reply). --no-restart (or NO_RESTART=yes) skips it.
         do_restart=yes; [ "${NO_RESTART:-}" = "yes" ] && do_restart=no; inst_args=()
         for a in "$@"; do
             case "$a" in
                 --restart) do_restart=yes ;;
+                --now) do_restart=now ;;
                 --no-restart) do_restart=no ;;
                 *) inst_args+=("$a") ;;
             esac
@@ -2084,9 +2167,10 @@ case "${1:-status}" in
         [ "$_opt_claude" = "yes" ] && inst_args+=("--claude")
         [ "$_opt_agy" = "yes" ] && inst_args+=("--agy")
         NO_RESTART=yes bash "$REPO_DIR/setup-claude-service.sh" "${inst_args[@]}" || exit 1
-        if [ "$do_restart" = "yes" ]; then
+        if [ "$do_restart" = "now" ]; then
             full_restart 10
-            echo "claude.service restarts in ~10 s (running sessions end; use --no-restart to skip)."
+            echo "claude.service restarts in ~10 s (running sessions end)."
+        elif [ "$do_restart" = "yes" ]; then restart_when_idle
         else echo "Not restarted: the new watchdog runs after 'claude-service restart'."; fi ;;
     token)
         echo "Not supported: tokens from 'claude setup-token' are inference-only and Remote Control exits right after start with them."
@@ -2974,8 +3058,10 @@ $b $a"
                 esac ;;
             *) echo "Usage: claude-service inbox [status|list|all|summary|done <file...> [outcome]|services [<machine>]|service add|remove <name>|send <target>[:<service>] <name> [file]|ask <target>[:<service>] <name> [file] [--ticket <id>] [--wait [min]]|reply <file|ticket> [name] [file] [--to <target>] [--wait [min]]|ticket <topic>|wait <ticket> [min]|claim [min] [label]|unclaim|watch [min] [label]|register <name> --host user@addr|bind <from> <to> [--both]|unbind|machines [--check]|remove <name>]"; exit 1 ;;
         esac ;;
+    restart-wait) restart_wait ;;   # internal: the waiting process of restart_when_idle
     restart)
-        if [ "$TARGET_BACKEND" = "agy" ]; then
+        if [ "${2:-}" = "--when-idle" ]; then restart_when_idle
+        elif [ "$TARGET_BACKEND" = "agy" ]; then
             if [ "$EFF_AGY_MODE" = "server" ]; then
                 agy remote-control start --name "$EFF_AGY_NAME" && echo "restarted Antigravity remote-control daemon ($EFF_AGY_NAME)"
             else
@@ -3147,7 +3233,7 @@ PY
             want_claude && echo "claude:      $(claude --version 2>/dev/null || echo 'not installed')"
             want_agy && echo "agy:         $(agy --version 2>/dev/null | head -1 || echo 'not installed')"
         fi ;;
-    *) echo "Usage: claude-service [--claude] [--agy] status|backend [--claude] [--agy]|sync-links|links|update [--no-restart]|name [new]|login|login-code|login-status|login-stop|inbox|restart|logs [lines]|attach [claude|agy]|version"; exit 1 ;;
+    *) echo "Usage: claude-service [--claude] [--agy] status|backend [--claude] [--agy]|sync-links|links|update [--now|--no-restart]|name [new]|login|login-code|login-status|login-stop|inbox|restart [--when-idle]|logs [lines]|attach [claude|agy]|version"; exit 1 ;;
 esac
 EOF
 chmod +x "$HOME/.local/bin/claude-service.new"
