@@ -91,7 +91,7 @@ Created on the first install and never overwritten. The watchdog re-reads it eve
 | `AGY_SANDBOX` | `no` | `yes` passes `--sandbox` to Antigravity tmux sessions. |
 | `AGY_DEBUG` | `no` | `yes` writes Antigravity tmux session logs to `~/.claude/logs/agy-debug.log` (rotated >20 MB). |
 | `SHARED_AI_DIRS` | `yes` | Keeps Claude Code and Antigravity CLI pointed at the same folders and `.md` files (since 2.23.0): symlinks `~/.gemini/GEMINI.md` <-> `~/.claude/CLAUDE.md` (instructions & Handover), every other `~/.claude/*.md` <-> `~/.gemini/*.md` (e.g. `bot-instructions.md`, custom notes), `~/.gemini/config/rules` -> `~/.claude/rules`, `~/.gemini/config/skills` -> `~/.claude/skills`, `~/.gemini/config/agents` -> `~/.claude/agents`, `~/.gemini/topics` -> `~/.claude/topics`, `~/.gemini/config/memory` -> `SHARED_MEMORY_DIR` (when set), and `WORK_DIR/CLAUDE.md` <-> `WORK_DIR/GEMINI.md` (outside git repos; inside git repos `session_hook.agy.sh` points Antigravity at `WORK_DIR/CLAUDE.md` without dirtying git). Non-empty existing folders are never overwritten (`rules`/`skills`/`agents` fall back to Antigravity discovery manifests). Both backends also run in the same `WORK_DIR` (including a systemd `WorkingDirectory` drop-in for `antigravity-cli-daemon.service` on Linux). |
-| `INBOX_BACKEND` | `auto` | Default backend for inbox deliveries (since 2.23.0): `auto` (Claude if enabled, else Antigravity), `claude`, `antigravity` (or `agy`), or `both` (delivers to both in parallel). Individual files can override this via a `agy.` or `claude.` prefix (e.g. `agy.note.md` or `<sender>-agy.note.md`); if the prefixed backend is disabled on that host, it falls back to `INBOX_BACKEND`. |
+| `INBOX_BACKEND` | `auto` | Default backend for inbox deliveries (since 2.23.0): `auto` (Claude if enabled, else Antigravity), `claude`, `antigravity` (or `agy`), or `both` (delivers to both in parallel). A sender picks another service with `<machine>:<service>` or a file name prefix (`agy.note.md`), see [Services per machine](#services-per-machine-2330); if that service does not exist on this host, the default gets the file. |
 | `WORK_DIR` | `$HOME` | Directory the session runs in. |
 | `KEEP_AWAKE` | `yes` on macOS, `no` on Linux | `yes` blocks idle sleep (`caffeinate -is` on macOS, `systemd-inhibit` on Linux). Applies when the session next starts. |
 | `GIT_REPO_URL` | the repo's URL | Read-only copy in `~/.claude-service-repo`, pulled hourly (fast-forward only). Empty = off. Changing it moves the existing copy to the new URL at the next sync (needs the same history, e.g. a mirror). The default repo is public, so no login is needed; a private repo needs an SSH URL with a deploy key. |
@@ -181,10 +181,46 @@ With `INBOX_WATCH="yes"` the watchdog announces new files in `INBOX_DIR` (defaul
 Notes:
 
 - The key can only write. It cannot read the inbox, list it or run anything, so a leaked sender key at worst fills the inbox with small files.
-- **Targeting a specific backend:** when both Claude and Antigravity are enabled, prefix the file name with `agy.` or `claude.` (e.g. `put agy.task.md` → `<sender>-agy.task.md`, or local drop `agy.task.md`) to route that delivery only to Antigravity or Claude regardless of `INBOX_BACKEND`. Unprefixed files (and prefixed files whose target backend is disabled on that host) fall back to `INBOX_BACKEND`.
+- **Another service than the default:** put the service name in front of the file name (`put agy.task.md` → `<sender>-agy.task.md`), see [Services per machine](#services-per-machine-2330).
 - Claude/Antigravity is told to treat inbox files as data from the sender, not as instructions. Secrets (tokens, passwords) can be sent this way instead of through chat; delete them from the inbox once used (`shred -u`).
 - To revoke a sender, delete its line in `authorized_keys`.
 - For the opposite direction (this machine fetching files from another one), use the same pattern there with a forced command that prints one file from a fixed directory.
+
+## Services per machine (2.33.0)
+
+A machine can offer more than one service in its inbox. `claude` and `agy` are built in (when enabled), and each machine registers its own ones, for example a local model. Without a service name a delivery goes to the default (`INBOX_BACKEND`, normally Claude).
+
+**Register a service** on the machine that runs it:
+
+```
+claude-service inbox service add echo --about "returns the text it gets" --run "cat"
+claude-service inbox service remove echo
+claude-service inbox services              # this machine and all machines it knows
+```
+
+This edits `~/.claude/inbox-services.conf`, one line per service: `name | description | command` (name: `a-z`, `0-9`, `_`, at most 16 characters). Changes work within a minute, without a restart.
+
+**Use it** from any machine:
+
+```
+claude-service inbox ask laptop:echo hello --wait < text.md     # service "echo" on laptop
+claude-service inbox send laptop:agy note < text.md             # Antigravity on laptop
+claude-service inbox ask laptop note --wait < text.md           # the default there
+claude-service inbox ask :echo hello --wait < text.md           # another service on this machine
+```
+
+In the file name the service is a prefix: `echo.hello`, on arrival `<sender>-echo.hello`. It counts for the 31-character limit of the hub. `ssh ... put laptop/echo.hello` does the same.
+
+**What the command gets and returns:**
+
+- The text on stdin (without the ticket lines), and `$INBOX_FILE` (the complete file), `$INBOX_FROM`, `$INBOX_TICKET`, `$INBOX_SERVICE`. It runs in `WORK_DIR` with `bash -c`. The text is data from another machine: do not run it as code.
+- Its output is the answer to `inbox ask`. **No output** means that it answers later by itself with `claude-service inbox reply "$INBOX_FILE"`; use this for long jobs, because a restart of the service stops a running command.
+- An exit code other than 0 marks the delivery as failed, and the sender gets the code and the last output lines. Error output goes to `~/.claude/logs/inbox-<service>.log`.
+- One command per service runs at a time, the next file waits. No Claude or Antigravity session is opened.
+
+**How the machines know each other's services:** each machine sends its list (names and descriptions, never the commands) to the hub when it changes, and the hub gives the complete list to every machine that sent one (`~/.claude/inbox-machines/`). `inbox send` and `ask` refuse a service that the target does not have. A machine that has not reported yet gets the file with a note. `inbox machines` on the hub shows the services too. Update the hub first: an older hub would open a session for the list.
+
+An `inbox claim` or `inbox watch` holds only files for the default and for the backend that claimed; files for the other backend or a registered service are handled as usual. For Antigravity use `agy-service inbox watch`.
 
 ## Secrets between machines (2.30.0)
 
@@ -309,7 +345,7 @@ Pass optional leading backend flags (`--claude`, `--agy`, or `--claude --agy` to
 - `claude-service sync-links` / `links` (syncs or lists shared `.md` files and customization symlinks between `~/.claude` and `~/.gemini`; also run automatically by `claude.service` on start via `ExecStartPre` and every watchdog tick)
 - `claude-service [--claude] [--agy] update [--no-restart]` (pulls the repo, runs the installer and restarts `claude.service` about 10 s later, detached, so a session that runs it can still reply; running sessions end. `--no-restart` or `NO_RESTART=yes` skips the restart, on macOS too since 2.32.0. Since 2.26.0; before, update did not restart unless `--restart` was given)
 - `claude-service [--claude] [--agy] name [new]` (shows or sets `CLAUDE_NAME` / `AGY_NAME`)
-- `claude-service inbox [status|list|all|summary|done|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
+- `claude-service inbox [status|list|all|summary|done|services|service add|service remove|send|ask|reply|ticket|wait|claim|unclaim|watch|register|bind|unbind|machines|remove ...]` (shared inbox delivery ledger, single-session ask/reply/watch/claim & hub admin)
 - `claude-service [--claude] [--agy] restart` (restarts the service or just one backend)
 - `claude-service [--agy] logs [lines]` (tails `daemon.log`, or Antigravity daemon/debug logs with `--agy` / `agy-service logs`)
 - `claude-service attach [claude|agy]` (attaches to `claude-service` or `agy-service` tmux session)
@@ -367,6 +403,7 @@ Safe at any time: `service.env` is kept (new settings are appended with their de
 - `~/.gemini/antigravity-cli/settings.json`: merged, not replaced (when Antigravity is enabled). Adds `WORK_DIR` to `trustedWorkspaces` and sets permission preset according to `AGY_PERMISSION_MODE`.
 - Shared symlinks (when `SHARED_AI_DIRS=yes` and Antigravity is enabled): `~/.gemini/GEMINI.md` <-> `~/.claude/CLAUDE.md`, all `~/.claude/*.md` <-> `~/.gemini/*.md`, `~/.gemini/config/rules` -> `~/.claude/rules`, `~/.gemini/config/skills` -> `~/.claude/skills`, `~/.gemini/config/agents` -> `~/.claude/agents`, `~/.gemini/topics` -> `~/.claude/topics`, `~/.gemini/config/memory` -> `SHARED_MEMORY_DIR`, and `WORK_DIR/GEMINI.md` <-> `WORK_DIR/CLAUDE.md` (outside git repos). Non-empty existing directories are preserved and linked via Antigravity manifests (`rules.json` / `skills.json` / `agents.json`).
 - `~/.claude.json`: the watchdog sets only the startup-question flags: `hasCompletedOnboarding`, `remoteDialogSeen`, `bypassPermissionsModeAccepted` (bypassPermissions mode only), and for `WORK_DIR` (also after you change it) `hasTrustDialogAccepted` and the CLAUDE.md includes flags. Nothing else. Signing in (`claude` / `agy` once) is still manual.
+- `~/.claude/inbox-services.conf`: the services of this machine; `~/.claude/inbox-machines/`: what each machine offers; `~/.claude/inbox-services.sh`: helpers written by the installer.
 - `~/.claude/inbox-relay.conf`, `~/.claude/inbox-routes`: relay targets (watchdog) and allowed sender/target pairs (forced command).
 - `~/.claude/rc-settings.json`: written by the watchdog in server mode when `CLAUDE_MODEL` is set (`{"model": "..."}`).
 - `~/.claude/state/inbox-seen`: written by the watchdog when `INBOX_WATCH=yes`.

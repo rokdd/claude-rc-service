@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.32.1"
+SCRIPT_VERSION="2.33.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -352,7 +352,7 @@ add_setting AGY_DEBUG "# Debug log for Antigravity CLI tmux sessions in ~/.claud
 add_setting SHARED_AI_DIRS "# Share all .md files and customization folders across Claude and Antigravity via symlinks (2.23.0): ~/.gemini/GEMINI.md <-> ~/.claude/CLAUDE.md, all ~/.claude/*.md <-> ~/.gemini/*.md, rules/skills/agents/topics/memory folders, and WORK_DIR/CLAUDE.md <-> GEMINI.md (outside git repos). Non-empty folders are never overwritten." "$SHARED_AI_DIRS"
 add_setting INBOX_WATCH "# yes = tell the session when new or changed files appear in INBOX_DIR (it gets one line with the file names, never the contents)" "$INBOX_WATCH"
 add_setting INBOX_DIR "# Directory watched for the inbox (files dropped by other machines or scripts)" "$INBOX_DIR"
-add_setting INBOX_BACKEND "# Default backend for inbox deliveries (2.23.0): auto (claude if enabled else antigravity), claude, antigravity, or both. Filename prefix agy./claude. overrides per file." "$INBOX_BACKEND"
+add_setting INBOX_BACKEND "# Default backend for inbox deliveries (2.23.0): auto (claude if enabled else antigravity), claude, antigravity, or both. Address another service with <machine>:<service> (inbox send|ask) or the file name prefix <service>." "$INBOX_BACKEND"
 add_setting INBOX_TRUSTED "# yes = deliveries come from your own machines and count as approved by you: the inbox session does what they ask without asking you first (it still asks for destructive/irreversible steps, secrets or unclear requests). no = it asks whenever it needs a decision" "${INBOX_TRUSTED:-yes}"
 add_setting INBOX_ASK_HOURS "# Hours a question (claude-service inbox ask/ticket) may wait for its answer; the asking session is kept open that long" "${INBOX_ASK_HOURS:-48}"
 add_setting INBOX_SEND_CMD "# Spoke send command (2.25.0): used by 'claude-service inbox send|ask|reply' when INBOX_DIR/<target>/ does not exist, e.g. 'ssh -i ~/.ssh/hub_inbox sync@hub'. Empty = hub outboxes only." "${INBOX_SEND_CMD:-}"
@@ -387,6 +387,76 @@ add_setting NTFY_READ_TOKEN_FILE "# Optional read-only ntfy token file for subsc
 add_setting NTFY_WRITE_TOKEN_FILE "# Optional write-only ntfy token file for publishing (overrides NTFY_TOKEN_FILE on write, for split read/write token setups)." "${NTFY_WRITE_TOKEN_FILE:-}"
 add_setting NTFY_NAME "# Machine prefix for ntfy login commands (/login <name>). Empty = CLAUDE_NAME (or hostname), lowercased." "${NTFY_NAME:-}"
 add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" "${SHARED_MEMORY_DIR:-}"
+# Inbox services (2.33.0): helpers shared by the watchdog and claude-service
+cat > "$TARGET_DIR/inbox-services.sh.new" <<'EOF'
+# Written by the installer, sourced by claude-bootstrap.sh and claude-service. Do not edit: your services are in inbox-services.conf.
+SVC_CONF="$TARGET_DIR/inbox-services.conf"     # services of this machine: name | description | command
+SVC_REG="$TARGET_DIR/inbox-machines"           # what the machines offer, one file per machine: service|description|default
+service_lines() {   # own services from the config: name<TAB>description<TAB>command (invalid lines are left out)
+    [ -f "$SVC_CONF" ] || return 0
+    awk -F'|' '/^[[:space:]]*#/ || NF<3 {next}
+        { n=$1; a=$2; c=$0; sub(/^[^|]*[|][^|]*[|]/,"",c)
+          gsub(/^[[:space:]]+|[[:space:]]+$/,"",n); gsub(/^[[:space:]]+|[[:space:]]+$/,"",a); gsub(/^[[:space:]]+|[[:space:]]+$/,"",c)
+          gsub(/[^A-Za-z0-9 .,:;()\/+_-]/,"",a)
+          if (n !~ /^[a-z][a-z0-9_]*$/ || length(n)>16 || c=="" || seen[n]++) next
+          if (n ~ /^(claude|agy|antigravity|both|auto|local|secret|re)$/) next
+          print n "\t" substr(a,1,80) "\t" c }' "$SVC_CONF"
+}
+service_has() { service_lines | cut -f1 | grep -qxF -- "$1"; }
+service_command() { service_lines | awk -F'\t' -v n="$1" '$1==n {sub(/^[^\t]*\t[^\t]*\t/,""); print; exit}'; }
+service_local_list() {   # everything this machine offers: service|description|default
+    local dc="" da=""
+    case "${INBOX_BACKEND:-auto}" in
+        claude) dc=default ;;
+        antigravity|agy) da=default ;;
+        both) dc=default; da=default ;;
+        *) if [ "${USE_CLAUDE:-yes}" = "yes" ]; then dc=default; else da=default; fi ;;
+    esac
+    [ "${USE_CLAUDE:-yes}" = "yes" ] && echo "claude|Claude Code|$dc"
+    [ "${USE_ANTIGRAVITY:-no}" = "yes" ] && echo "agy|Antigravity|$da"
+    service_lines | awk -F'\t' '{print $1 "|" $2 "|"}'
+    return 0
+}
+service_clean() {   # stdin: list from another machine; keeps only well-formed lines (service|description|default)
+    LC_ALL=C grep -E '^[a-z][a-z0-9_]{0,15}\|[A-Za-z0-9 .,:;()/+_-]{0,80}\|(default)?$' | head -n 30
+    return 0
+}
+# Service an inbox file is addressed to: "<service>.<name>" or "<sender>-<service>.<name>". Only claude, agy and the services of
+# this machine count. In the "<sender>-" form a bare extension (laptop-fix-claude.md) is not an address.
+inbox_file_service() {
+    local rest="$1" h t first=1
+    while :; do
+        h="${rest%%.*}"; t="${rest#*.}"
+        if [ "$h" != "$rest" ] && [ -n "$t" ] && [[ "$h" =~ ^[a-z][a-z0-9_]{0,15}$ ]]; then
+            if [ "$first" = 0 ]; then
+                case "$t" in md|txt|log|json|yaml|yml|toml|ini|conf|env|sh|py|token) h="" ;; esac
+            fi
+            case "$h" in
+                "") ;;
+                claude|agy) echo "$h"; return 0 ;;
+                *) service_has "$h" && { echo "$h"; return 0; } ;;
+            esac
+        fi
+        [[ "$rest" == *-* ]] || return 1
+        rest="${rest#*-}"; first=0
+    done
+}
+inbox_internal_file() {   # 0 = handled by the watchdog itself (service lists, secrets), never by a session
+    [[ "$1" =~ ^([A-Za-z0-9._-]+-)?services\.reg$ || "$1" == services-all.reg || "$1" =~ (^|-)secret-[A-Za-z0-9._-]+\.gpg$ ]]
+}
+EOF
+mv -f "$TARGET_DIR/inbox-services.sh.new" "$TARGET_DIR/inbox-services.sh"
+if [ ! -f "$TARGET_DIR/inbox-services.conf" ]; then
+    cat > "$TARGET_DIR/inbox-services.conf" <<'EOF'
+# Inbox services of this machine (README, "Services per machine"). claude and agy are built in and not listed here.
+# One line per service:   name | short description (other machines see it) | command (stays on this machine)
+# Manage with:  claude-service inbox service add <name> --about "..." --run "<command>"  /  service remove <name>  /  services
+# The command gets the text on stdin and the file path in $INBOX_FILE. Its output is sent back if the sender asked (inbox ask).
+# Example:
+# echo | returns the text it gets | cat
+EOF
+fi
+
 cat > "$HOME/.local/bin/claude-bootstrap.sh.new" <<'EOF'
 #!/bin/bash
 export PATH="$HOME/.local/bin:$HOME/.gemini/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:$PATH"
@@ -406,6 +476,7 @@ ntfy_pid=""
 ntfy_sig=""
 NTFY_PID_FILE="$TARGET_DIR/state/ntfy-login.pid"
 NTFY_HELPER="$HOME/.local/bin/claude-ntfy-login.py"
+. "$TARGET_DIR/inbox-services.sh"
 
 mkdir -p "$TARGET_DIR/logs" "$TARGET_DIR/state"
 exec >> "$TARGET_DIR/logs/daemon.log" 2>&1
@@ -547,49 +618,13 @@ inbox_targets() {
     esac
 }
 
-# Detect optional backend prefix in an inbox filename:
-#   agy.<name> / <sender>-agy.<name>       -> antigravity
-#   claude.<name> / <sender>-claude.<name> -> claude
-# For <sender>-... forms, bare extensions (e.g. laptop-fix-claude.md) are ignored so normal names do not false-match.
-inbox_prefix_backend() {
-    local n="$1" rest head
-    case "$n" in
-        agy.?*) echo antigravity; return 0 ;;
-        claude.?*) echo claude; return 0 ;;
-    esac
-    rest="$n"
-    while [[ "$rest" == *-* ]]; do
-        rest="${rest#*-}"
-        case "$rest" in
-            agy.?*)
-                head="${rest#agy.}"
-                case "$head" in
-                    md|txt|log|json|yaml|yml|toml|ini|conf|env|sh|py|token) ;;
-                    *) echo antigravity; return 0 ;;
-                esac ;;
-            claude.?*)
-                head="${rest#claude.}"
-                case "$head" in
-                    md|txt|log|json|yaml|yml|toml|ini|conf|env|sh|py|token) ;;
-                    *) echo claude; return 0 ;;
-                esac ;;
-        esac
-    done
-    return 1
-}
-
-# Resolve which backend(s) handle a specific inbox file:
-# agy./claude. prefix overrides INBOX_BACKEND when that backend is enabled;
-# if the prefixed backend is disabled on this host, fall back to inbox_targets so nothing is dropped.
+# Resolve which backend(s) handle a specific inbox file: an agy./claude. address (inbox_file_service) overrides
+# INBOX_BACKEND when that backend is enabled; otherwise fall back to inbox_targets so nothing is dropped.
 inbox_targets_for_file() {
-    local pfx
-    if pfx=$(inbox_prefix_backend "$1"); then
-        if [ "$pfx" = "antigravity" ] && [ "$USE_ANTIGRAVITY" = "yes" ]; then
-            echo antigravity; return
-        elif [ "$pfx" = "claude" ] && [ "$USE_CLAUDE" = "yes" ]; then
-            echo claude; return
-        fi
-    fi
+    case "$(inbox_file_service "$1")" in
+        agy) [ "$USE_ANTIGRAVITY" = "yes" ] && { echo antigravity; return; } ;;
+        claude) [ "$USE_CLAUDE" = "yes" ] && { echo claude; return; } ;;
+    esac
     inbox_targets
 }
 
@@ -628,6 +663,15 @@ inbox_claim_window() {   # prints tmux window of active claim, if any
     IFS='|' read -r pid exp win lbl < "$cf" || return 1
     [ -n "$win" ] && echo "$win"
 }
+inbox_claim_covers() {   # $1 = file: does the active claim keep it for the claiming session? Not if it is addressed to the other backend
+    local lbl cb=claude svc
+    IFS='|' read -r _ _ _ lbl < "$TARGET_DIR/state/inbox-claim" 2>/dev/null
+    [[ "$lbl" == agy* ]] && cb=agy
+    svc=$(inbox_file_service "$1") || return 0
+    [ "$svc" = "agy" ] && [ "$USE_ANTIGRAVITY" != "yes" ] && return 0
+    [ "$svc" = "claude" ] && [ "$USE_CLAUDE" != "yes" ] && return 0
+    [ "$svc" = "$cb" ]
+}
 inbox_log() {   # status ledger, one line per event: epoch<TAB>file<TAB>open|done|failed<TAB>tmux window<TAB>note; the newest line per file wins
     printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" "$3" "$4" >> "$TARGET_DIR/state/inbox-status"
 }
@@ -639,6 +683,100 @@ inbox_sweep() {   # an open delivery whose session window is gone without 'done'
         sess="$SESSION"; [[ "$w" == agy-inbox-* ]] && sess="$AGY_SESSION"
         "$TMUX" list-windows -t "$sess" -F '#W' 2>/dev/null | grep -qxF "$w" || inbox_log "$f" failed "$w" "session ended without done"
     done < <(awk -F'\t' '{l[$2]=$0} END{for(k in l)print l[k]}' "$st")
+    # a service command that is gone without a result (restart, reboot)
+    while IFS=$'\t' read -r t f s w _; do
+        [ "$s" = "open" ] && [[ "$w" == svc-* ]] && [ $(( $(date +%s) - t )) -ge 90 ] || continue
+        service_busy "${w#svc-}" "$f" && continue
+        [ "$(awk -F'\t' -v f="$f" '$2==f{l=$3} END{print l}' "$st")" = "open" ] || continue
+        inbox_log "$f" failed "$w" "${w#svc-} was stopped before it finished"
+        service_answer "$f" "${w#svc-} was stopped before it finished (service restart or reboot). Please send it again."
+    done < <(awk -F'\t' '{l[$2]=$0} END{for(k in l)print l[k]}' "$st")
+}
+# Inbox services (2.33.0): a file addressed to a service of this machine (inbox-services.conf) runs its command, no Claude/Antigravity
+# session. One command per service at a time; the next file waits. Output = the answer if the sender asked with a ticket.
+service_busy() {   # $1 = service, $2 = file (optional): its command is still running
+    local pid n
+    read -r pid n 2>/dev/null < "$TARGET_DIR/state/svc-$1.pid" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+    case "$(ps -p "$pid" -o command= 2>/dev/null)" in *claude-bootstrap*) ;; *) return 1 ;; esac
+    [ -z "${2:-}" ] || [ "$n" = "$2" ]
+}
+service_answer() {   # $1 = file, $2 = text: answers the ticket in the file, if there is one
+    head -n 5 "$INBOX_DIR/$1" 2>/dev/null | LC_ALL=C grep -q '^Ticket: [a-z0-9]\{8\}$' || return 0
+    printf '%s\n' "$2" | head -c 60000 | "$HOME/.local/bin/claude-service" inbox reply "$INBOX_DIR/$1"
+}
+service_run() {   # $1 = service, $2 = file (runs in the background)
+    local s="$1" n="$2" f="$INBOX_DIR/$2" cmd out rc tk from note elog="$TARGET_DIR/logs/inbox-$1.log"
+    cmd=$(service_command "$s"); out=$(mktemp) || return 1
+    tk=$(head -n 5 "$f" | sed -nE 's/^Ticket: ([a-z0-9]{8})$/\1/p' | head -n 1)
+    from=$(head -n 5 "$f" | sed -nE 's/^Asked-by: ([A-Za-z0-9._-]+)$/\1/p' | head -n 1)
+    [ "$({ wc -c < "$elog"; } 2>/dev/null || echo 0)" -gt 1000000 ] && tail -n 500 "$elog" > "$elog.tmp" && mv "$elog.tmp" "$elog"
+    echo "[$(date)] $n" >> "$elog"
+    # the text without the ticket lines on stdin; the complete file is $INBOX_FILE
+    awk 'BEGIN{h=1} h && /^(Ticket|In-Reply-To|Asked-by|Answer):/ {next} h && /^[[:space:]]*$/ {h=0; next} {h=0; print}' "$f" 2>/dev/null \
+        | ( cd "$WORK_DIR" 2>/dev/null || cd "$HOME"; INBOX_FILE="$f" INBOX_SERVICE="$s" INBOX_TICKET="$tk" INBOX_FROM="$from" exec bash -c "$cmd" "$s" ) > "$out" 2>> "$elog"
+    rc=${PIPESTATUS[1]}
+    note=$(LC_ALL=C tr -d '\000-\010\013-\037' < "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr '\t' ' ' | cut -c1-150)
+    if [ "$rc" = 0 ]; then
+        inbox_log "$n" done "svc-$s" "$s: ${note:-ok}"
+        # no output = the command answers later by itself (claude-service inbox reply "$INBOX_FILE")
+        [ -n "$note" ] && service_answer "$n" "$(cat "$out")"
+    else
+        inbox_log "$n" failed "svc-$s" "$s: exit code $rc, see logs/inbox-$s.log"
+        service_answer "$n" "$s failed with exit code $rc.
+$(tail -n 20 "$out")"
+    fi
+    echo "[$(date)] Inbox ($s): $n finished with exit code $rc"
+    rm -f "$out"
+}
+service_start() {   # $1 = service, $2 = file
+    echo "[$(date)] Inbox ($1): running the command for $2"
+    inbox_log "$2" open "svc-$1" ""
+    service_run "$1" "$2" < /dev/null &
+    echo "$! $2" > "$TARGET_DIR/state/svc-$1.pid"
+}
+# Who offers what: every machine sends its list (names and descriptions, never commands) to the hub as services.reg; the hub keeps one
+# file per machine in inbox-machines/ and gives the complete list (services-all.reg) to every machine that sent one.
+last_service_publish=0
+service_sync() {
+    local relay="$TARGET_DIR/inbox-relay.conf" f n m t all me now cur
+    mkdir -p "$SVC_REG"; now=$(date +%s); cur=$(service_local_list)
+    if [ -f "$relay" ]; then
+        me="${INBOX_HUB_NAME:-$(hostname -s)}"
+        [ "$(cat "$SVC_REG/$me" 2>/dev/null)" = "$cur" ] || printf '%s\n' "$cur" > "$SVC_REG/$me"
+        for f in "$INBOX_DIR"/*-services.reg; do
+            [ -f "$f" ] || continue
+            m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
+            [ $(( now - m )) -ge 3 ] || continue
+            n=$(basename "$f"); n="${n%-services.reg}"
+            if grep -q "^$n " "$relay"; then
+                service_clean < "$f" > "$SVC_REG/$n"
+                : > "$TARGET_DIR/state/services-sent-$n"
+                echo "[$(date)] Inbox services of $n: $(cut -d'|' -f1 "$SVC_REG/$n" | tr '\n' ' ')"
+            fi
+            rm -f "$f"
+        done
+        all=$(for f in "$SVC_REG"/*; do [ -s "$f" ] && sed "s/^/$(basename "$f")|/" "$f"; done)
+        for f in "$SVC_REG"/*; do
+            t=$(basename "$f"); [ -s "$f" ] && [ "$t" != "$me" ] && [ -d "$INBOX_DIR/$t" ] || continue
+            [ "$(cat "$TARGET_DIR/state/services-sent-$t" 2>/dev/null)" = "$all" ] && continue
+            m=$(mktemp "$INBOX_DIR/$t/.send.XXXXXX") || continue
+            printf '%s\n' "$all" > "$m" && chmod 640 "$m" && mv -f "$m" "$INBOX_DIR/$t/services-all.reg" && printf '%s\n' "$all" > "$TARGET_DIR/state/services-sent-$t"
+        done
+    elif [ -n "${INBOX_SEND_CMD:-}" ]; then
+        f="$INBOX_DIR/services-all.reg"
+        if [ -f "$f" ]; then
+            all=$(LC_ALL=C grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{0,30}\|' "$f"); rm -f "$f"
+            for n in "$SVC_REG"/*; do [ -f "$n" ] && : > "$n"; done     # empty = machine unknown
+            while IFS= read -r n; do
+                [ -n "$n" ] && printf '%s\n' "${n#*|}" | service_clean >> "$SVC_REG/${n%%|*}"
+            done <<< "$all"
+        fi
+        if [ "$(cat "$TARGET_DIR/state/services-published" 2>/dev/null)" != "$cur" ] && [ $(( now - last_service_publish )) -ge 600 ]; then
+            last_service_publish=$now
+            "$HOME/.local/bin/claude-service" inbox services publish
+        fi
+    fi
 }
 inbox_reap_session() {   # $1 = tmux session, $2 = window prefix (inbox- or agy-inbox-)
     local sess="$1" pfx="$2" h="${INBOX_KEEP_HOURS:-24}" c="${INBOX_CLOSE_MINUTES:-10}" st="$TARGET_DIR/state/inbox-status" now w a d why cwin
@@ -706,7 +844,7 @@ inbox_relay() {
                 mkdir -p "$d/.sent" && mv -f "$f" "$d/.sent/$n"
                 echo "[$(date)] Inbox relay: $n -> $t"
                 logger -t inbox-relay "$n -> $t" 2>/dev/null || true
-            elif [ $(( $(date +%s) - m )) -ge 86400 ]; then
+            elif [ $(( $(date +%s) - m )) -ge 86400 ] && [ "$n" != services-all.reg ]; then
                 mkdir -p "$d/.failed" && mv -f "$f" "$d/.failed/$n"
                 inbox_log "$t/$n" failed "" "relay to $t failed for a day"
                 echo "[$(date)] Inbox relay: $n -> $t FAILED for a day, moved to $d/.failed"
@@ -743,7 +881,8 @@ ticket_orphans() {   # answered but nobody picked it up for 10 minutes: the aski
     [ -f "$st" ] || return 0
     while IFS=$'\t' read -r t tk s w f; do
         [ "$s" = "answered" ] && [ $(( $(date +%s) - t )) -ge 600 ] || continue
-        ticket_log "$tk" orphan "$w" "$f"; echo "$f"
+        ticket_log "$tk" orphan "$w" "$f"
+        if [[ "$w" == agy-* ]]; then echo "agy/$f"; else echo "/$f"; fi   # back to the backend that asked
     done < <(awk -F'\t' '{l[$2]=$0} END{for(k in l)print l[k]}' "$st")
 }
 inbox_one_backend_ready() {
@@ -763,7 +902,7 @@ inbox_backend_ready() {
     return 1
 }
 inbox_check() {
-    local seen="$TARGET_DIR/state/inbox-seen" first=0 f n m sig new_claude="" new_agy="" tlist b ready_any claimed=0
+    local seen="$TARGET_DIR/state/inbox-seen" first=0 f n m sig new_claude="" new_agy="" tlist b ready_any claimed=0 svc
     [ -d "$INBOX_DIR" ] || return 0
     mkdir -p "$TARGET_DIR/state"
     inbox_sweep
@@ -778,7 +917,7 @@ inbox_check() {
         [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$ ]] || continue
         m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) || continue
         [ $(( $(date +%s) - m )) -ge 5 ] || continue          # still being written, next round
-        [[ "$n" =~ (^|-)secret-[A-Za-z0-9._-]+\.gpg$ ]] && continue   # 2.30.0: secrets never start a session (secret_check moves them)
+        inbox_internal_file "$n" && continue                  # secrets and service lists never start a session
         sig="$n $m"
         grep -qxF "$sig" "$seen" && continue
         if [ "$first" = 1 ]; then
@@ -789,8 +928,15 @@ inbox_check() {
             echo "$sig" >> "$seen"
             continue
         fi
+        svc=$(inbox_file_service "$n") || svc=""
+        case "$svc" in
+            ""|claude|agy) ;;
+            *) service_busy "$svc" && continue                 # one at a time, retry next tick
+               echo "$sig" >> "$seen"; service_start "$svc" "$n"; continue ;;
+        esac
         # When an active session holds the inbox claim (or INBOX_OPEN_SESSIONS=no), leave non-ticket files unseen for 'inbox watch'
-        [ "$claimed" = 1 ] && continue
+        [ "${INBOX_OPEN_SESSIONS:-yes}" = "yes" ] || continue
+        [ "$claimed" = 1 ] && inbox_claim_covers "$n" && continue
         tlist=$(inbox_targets_for_file "$n")
         ready_any=0
         for b in $tlist; do
@@ -806,7 +952,10 @@ inbox_check() {
     [ "$(wc -l < "$seen")" -gt 1000 ] && tail -n 500 "$seen" > "$seen.tmp" && mv "$seen.tmp" "$seen"
     if [ "$claimed" = 0 ]; then
         for n in $(ticket_orphans); do
-            for b in $(inbox_targets_for_file "$n"); do
+            tlist=$(inbox_targets_for_file "${n#*/}")
+            [ "${n%%/*}" = "agy" ] && [ "$USE_ANTIGRAVITY" = "yes" ] && tlist=antigravity
+            n="${n#*/}"
+            for b in $tlist; do
                 [ "$b" = "claude" ] && new_claude="$new_claude $n"
                 [ "$b" = "antigravity" ] && new_agy="$new_agy $n"
             done
@@ -1307,7 +1456,8 @@ PY2
         inbox_relay
         forge_poll
         secret_check
-        inbox_backend_ready && inbox_check
+        service_sync
+        { inbox_backend_ready || [ -n "$(service_lines)" ]; } && inbox_check
         inbox_reap
     fi
 
@@ -1731,6 +1881,7 @@ USE_CLAUDE="yes"
 USE_ANTIGRAVITY="no"
 INBOX_BACKEND="auto"
 [ -f "$TARGET_DIR/service.env" ] && . "$TARGET_DIR/service.env"
+. "$TARGET_DIR/inbox-services.sh"
 
 _opt_claude=no
 _opt_agy=no
@@ -2227,12 +2378,46 @@ case "${1:-status}" in
             return 1
         }
         inbox_me() { printf '%s' "${INBOX_ME:-${CLAUDE_NAME:-$(hostname -s)}}"; }
+        hub_put() {   # $1 = [<target>/]<name>, stdin = content
+            local scmd i
+            read -ra scmd <<< "$INBOX_SEND_CMD"
+            for i in "${!scmd[@]}"; do
+                case "${scmd[$i]}" in
+                    "~/"*) scmd[$i]="$HOME/${scmd[$i]:2}" ;;
+                esac
+            done
+            "${scmd[@]}" put "$1"
+        }
+        my_backend() {   # which backend runs this command: agy-service/--agy or a window of the Antigravity tmux session = agy, else claude
+            local s=""
+            [ -n "${TMUX_PANE:-}" ] && s=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null)
+            if [ "$TARGET_BACKEND" = "agy" ] || [ "$s" = "$AGY_SESSION" ]; then echo agy; else echo claude; fi
+        }
+        split_target() {   # "<machine>[:<service>]" -> T0 and SVC (empty = the default of that machine); ":<service>" = this machine
+            local reg
+            T0="${1%%:*}"; SVC=""; [[ "$1" == *:* ]] && SVC="${1#*:}"
+            [ -n "$T0" ] || T0="local"
+            [ "$SVC" = "antigravity" ] && SVC="agy"
+            [ -n "$SVC" ] || return 0
+            [[ "$SVC" =~ ^[a-z][a-z0-9_]{0,15}$ ]] || { echo "invalid service name '$SVC'" >&2; return 1; }
+            if [ "$T0" = "local" ]; then reg=$(service_local_list); else reg=$(cat "$SVC_REG/$T0" 2>/dev/null); fi
+            if [ -z "$reg" ]; then
+                echo "note: the services of $T0 are not known here; if $SVC does not exist there, its default gets the file" >&2
+            elif ! printf '%s\n' "$reg" | cut -d'|' -f1 | grep -qxF -- "$SVC"; then
+                echo "$T0 has no service '$SVC' (it has: $(printf '%s\n' "$reg" | cut -d'|' -f1 | tr '\n' ' ')). Nothing sent." >&2; return 1
+            fi
+        }
         inbox_deliver() {   # $1 = target, $2 = name, stdin = content
-            local t0="$1" nm="$2" tmp scmd i
+            local t0="$1" nm="$2" tmp
             [[ "$t0" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,30}$ && "$nm" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || {
                 echo "invalid target '$t0' or file name '$nm'" >&2; return 1
             }
-            if [ -d "$IDIR/$t0" ]; then
+            if [ "$t0" = "local" ]; then   # another service on this machine
+                [ -d "$IDIR" ] || { echo "no inbox folder $IDIR" >&2; return 1; }
+                tmp=$(mktemp "$IDIR/.send.XXXXXX") || return 1
+                cat > "$tmp" && chmod 640 "$tmp" && mv -f "$tmp" "$IDIR/$nm" || { rm -f "$tmp"; return 1; }
+                return 0
+            elif [ -d "$IDIR/$t0" ]; then
                 tmp=$(mktemp "$IDIR/$t0/.send.XXXXXX") || return 1
                 cat > "$tmp" && chmod 640 "$tmp" && mv -f "$tmp" "$IDIR/$t0/$nm" || { rm -f "$tmp"; return 1; }
                 return 0
@@ -2242,13 +2427,7 @@ case "${1:-status}" in
                     echo "name '$nm' is ${#nm} characters; the hub accepts at most ${INBOX_HUB_NAME_MAX:-31}. Use a shorter name (e.g. amelie-limits-closed-day)." >&2
                     return 1
                 fi
-                read -ra scmd <<< "$INBOX_SEND_CMD"
-                for i in "${!scmd[@]}"; do
-                    case "${scmd[$i]}" in
-                        "~/"*) scmd[$i]="$HOME/${scmd[$i]:2}" ;;
-                    esac
-                done
-                "${scmd[@]}" put "$t0/$nm"
+                hub_put "$t0/$nm"
                 return $?
             else
                 echo "cannot send to '$t0': $IDIR/$t0 does not exist and INBOX_SEND_CMD is not set in $ENV_FILE" >&2
@@ -2274,7 +2453,7 @@ case "${1:-status}" in
             tk_log "$t" asked "$w" "$(echo "$1" | tr '\t\n' '  ' | cut -c1-100)"; echo "$t"
         }
         tk_header() {   # $1 ticket
-            local me; me=$(inbox_me)
+            local me; me=$(inbox_me); [ "${T0:-}" = "local" ] && me="local"
             echo "Ticket: $1"; echo "Asked-by: $me"
             echo "Answer: reply with 'claude-service inbox reply <this file>' or send a file named re-$1-<anything> back to $me (first line: In-Reply-To: $1). It continues the session that asked."
         }
@@ -2431,7 +2610,9 @@ case "${1:-status}" in
                     esac
                 done
                 t0="${pos[0]:-}"; nm="${pos[1]:-}"; [ -z "$bfile" ] && [ ${#pos[@]} -ge 3 ] && bfile="${pos[2]}"
-                [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox send <target> <name> [file|--file path]   (text from file or stdin)"; exit 1; }
+                [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox send <target>[:<service>] <name> [file|--file path]   (text from file or stdin)"; exit 1; }
+                split_target "$t0" || exit 1
+                t0="$T0"; nm="${SVC:+$SVC.}$nm"
                 inbox_body "$bfile" || exit 1
                 inbox_deliver "$t0" "$nm" < "$BODY" || exit 1
                 echo "sent $t0/$nm" ;;
@@ -2451,7 +2632,10 @@ case "${1:-status}" in
                     esac
                 done
                 t0="${pos[0]:-}"; nm="${pos[1]:-}"; [ -z "$bfile" ] && [ ${#pos[@]} -ge 3 ] && bfile="${pos[2]}"
-                [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox ask <target> <name> [file] [--ticket <id>] [--wait [minutes]]   (works on hub and spokes; text from file or stdin)"; exit 1; }
+                [ -n "$t0" ] && [ -n "$nm" ] || { echo "Usage: claude-service inbox ask <target>[:<service>] <name> [file] [--ticket <id>] [--wait [minutes]]   (works on hub and spokes; text from file or stdin)"; exit 1; }
+                split_target "$t0" || exit 1
+                t0="$T0"; nm="${SVC:+$SVC.}$nm"
+                [ "$t0" != "local" ] || [ -z "$tid" ] || { echo "--ticket does not work on the same machine: start a new ask" >&2; exit 1; }
                 inbox_body "$bfile" || exit 1
                 if [ -n "$tid" ]; then
                     [[ "$tid" =~ ^[a-z0-9]{8}$ ]] || { echo "invalid ticket id '$tid' (expected 8 lowercase letters/digits)" >&2; exit 1; }
@@ -2495,6 +2679,10 @@ case "${1:-status}" in
                     t=$(printf '%s\n' "$hdr" | sed -nE 's/^Ticket:[[:space:]]*([a-z0-9]{8})[[:space:]]*$/\1/p' | head -n 1)
                     [ -n "$t" ] || t=$(printf '%s\n' "$hdr" | sed -nE 's/^In-Reply-To:[[:space:]]*([a-z0-9]{8})[[:space:]]*$/\1/p' | head -n 1)
                     [ -n "$t" ] || t=$(basename "$src" | grep -oE 're-[a-z0-9]{8}' | head -n 1 | cut -c4- || true)
+                    if [ -z "$target" ]; then   # the sender part of the file name is set by the hub: better than Asked-by when it is a known machine
+                        bn=$(basename "$src"); bn="${bn%%-*}"
+                        if [ -d "$IDIR/$bn" ] || [ -s "$SVC_REG/$bn" ]; then target="$bn"; fi
+                    fi
                     if [ -z "$target" ]; then
                         target=$(printf '%s\n' "$hdr" | sed -nE 's/^Asked-by:[[:space:]]*([A-Za-z0-9][A-Za-z0-9._-]{0,30})[[:space:]]*$/\1/p' | head -n 1)
                     fi
@@ -2504,6 +2692,8 @@ case "${1:-status}" in
                     fi
                 fi
                 [ -n "$target" ] || { echo "could not determine reply target (pass --to <target>)" >&2; exit 1; }
+                split_target "$target" || exit 1
+                target="$T0"
                 inbox_body "$bfile" || exit 1
                 if [ "$do_wait" = yes ] && [ -z "$t" ]; then
                     t=$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 8)
@@ -2516,6 +2706,9 @@ case "${1:-status}" in
                 else
                     bn=$(basename "${src:-msg}"); rname="re-${bn#*-}"
                     rname="${rname:0:60}"
+                fi
+                if [ -n "$SVC" ]; then
+                    if [ -n "$t" ] && [[ "$rname" == "re-$t-"* ]]; then rname="re-$t-$SVC.${rname#re-"$t"-}"; else rname="$SVC.$rname"; fi
                 fi
                 {
                     if [ -n "$t" ]; then
@@ -2539,6 +2732,7 @@ case "${1:-status}" in
             claim)
                 mins="${3:-${INBOX_CLAIM_MINUTES:-120}}"; lbl="${4:-session}"
                 [[ "$mins" =~ ^[0-9]+$ ]] && [ "$mins" -gt 0 ] || { echo "Usage: claude-service inbox claim [minutes] [label]"; exit 1; }
+                [ "$(my_backend)" = "agy" ] && [[ "$lbl" != agy* ]] && lbl="agy $lbl"   # the watchdog reads the backend from the label
                 lbl=$(printf '%s' "$lbl" | tr '|\t\n' '   ' | cut -c1-40)
                 w=$(tk_win); exp=$(( $(date +%s) + mins * 60 ))
                 inbox_lock || { echo "could not acquire inbox lock" >&2; exit 1; }
@@ -2553,9 +2747,10 @@ case "${1:-status}" in
             watch)
                 mins="${3:-110}"; lbl="${4:-watch}"
                 [[ "$mins" =~ ^[0-9]+$ ]] || { echo "Usage: claude-service inbox watch [minutes] [label]   (claims the inbox and waits until new files arrive)"; exit 1; }
+                [ "$(my_backend)" = "agy" ] && [[ "$lbl" != agy* ]] && lbl="agy $lbl"   # the watchdog reads the backend from the label
                 lbl=$(printf '%s' "$lbl" | tr '|\t\n' '   ' | cut -c1-40)
                 grace="${INBOX_CLAIM_GRACE_MINUTES:-10}"; [[ "$grace" =~ ^[0-9]+$ ]] || grace=10
-                w=$(tk_win); now=$(date +%s); end=$(( now + mins * 60 ))
+                w=$(tk_win); now=$(date +%s); end=$(( now + mins * 60 )); cb=$(my_backend)
                 prev_exp=0; prev_lbl=""
                 inbox_lock || { echo "could not acquire inbox lock" >&2; exit 1; }
                 if inbox_claim_active; then
@@ -2599,6 +2794,14 @@ case "${1:-status}" in
                                     [ $(( now - m )) -ge 3 ] || continue
                                     sig="$n $m"
                                     grep -qxF "$sig" "$SEEN" && continue
+                                    inbox_internal_file "$n" && continue
+                                    # Leave files that are addressed to another service of this machine
+                                    case "$(inbox_file_service "$n")" in
+                                        "") ;;
+                                        claude) [ "$cb" = "claude" ] || [ "$USE_CLAUDE" != "yes" ] || continue ;;
+                                        agy) [ "$cb" = "agy" ] || [ "$USE_ANTIGRAVITY" != "yes" ] || continue ;;
+                                        *) continue ;;
+                                    esac
                                     # Do not steal a reply that belongs to another session's open ticket
                                     skip_tk=0
                                     for cand in $(tk_of_file "$f"); do
@@ -2639,6 +2842,44 @@ case "${1:-status}" in
                     fi
                     sleep 5
                 done ;;
+            service|services)
+                sub="${3:-list}"
+                case "$sub" in
+                add)
+                    nm="${4:-}"; about=""; run=""; if [ $# -ge 4 ]; then shift 4; else shift $#; fi
+                    while [ $# -gt 0 ]; do
+                        case "$1" in
+                            --about) about="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+                            --run) run="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+                            *) echo "unknown option $1" >&2; exit 1 ;;
+                        esac
+                    done
+                    [[ "$nm" =~ ^[a-z][a-z0-9_]{0,15}$ ]] && [ -n "$run" ] || { echo "Usage: claude-service inbox service add <name> --run \"<command>\" [--about \"<description>\"]   (name: a-z, 0-9, _; at most 16 characters)"; exit 1; }
+                    case "$nm" in claude|agy|antigravity|both|auto|local|secret|re) echo "'$nm' is a reserved name" >&2; exit 1 ;; esac
+                    [[ "$run$about" != *$'\n'* ]] || { echo "command and description must be one line (put longer commands into a script)" >&2; exit 1; }
+                    service_has "$nm" && { echo "$nm exists already (claude-service inbox service remove $nm first)" >&2; exit 1; }
+                    about=$(printf '%s' "$about" | tr '|' ' ')
+                    printf '%s | %s | %s\n' "$nm" "$about" "$run" >> "$SVC_CONF"
+                    echo "added $nm. Active within a minute (needs INBOX_WATCH=yes). Try it:  echo test | claude-service inbox ask :$nm try --wait 5" ;;
+                remove)
+                    nm="${4:-}"; service_has "$nm" || { echo "no service '$nm' in $SVC_CONF" >&2; exit 1; }
+                    tmp=$(mktemp) && awk -F'|' -v n="$nm" '{k=$1; gsub(/[[:space:]]/,"",k)} k!=n' "$SVC_CONF" > "$tmp" && cat "$tmp" > "$SVC_CONF"; rm -f "$tmp"
+                    echo "removed $nm" ;;
+                publish)
+                    [ -f "$TARGET_DIR/inbox-relay.conf" ] && { echo "this machine is the hub: its watchdog updates the list by itself"; exit 0; }
+                    [ -n "${INBOX_SEND_CMD:-}" ] || { echo "INBOX_SEND_CMD is not set in $ENV_FILE: no hub to send the list to" >&2; exit 1; }
+                    cur=$(service_local_list)
+                    printf '%s\n' "$cur" | hub_put services.reg > /dev/null || { echo "the hub did not take the service list" >&2; exit 1; }
+                    mkdir -p "$TARGET_DIR/state"; printf '%s\n' "$cur" > "$TARGET_DIR/state/services-published"
+                    echo "service list sent to the hub: $(printf '%s\n' "$cur" | cut -d'|' -f1 | tr '\n' ' ')" ;;
+                *)
+                    show() { awk -F'|' -v m="$1" '{printf "  %-24s %s%s\n", m ":" $1, $2, ($3=="default" ? "  (default)" : "")}'; }
+                    if [ "$sub" = "list" ]; then
+                        echo "This machine (own services: $SVC_CONF):"; service_local_list | show ""
+                        for f in "$SVC_REG"/*; do [ -s "$f" ] && { echo "$(basename "$f"):"; show "$(basename "$f")" < "$f"; }; done
+                    elif [ -s "$SVC_REG/$sub" ]; then show "$sub" < "$SVC_REG/$sub"
+                    else echo "no service list from '$sub' (Usage: claude-service inbox services [<machine>|publish] | service add|remove <name>)" >&2; exit 1; fi ;;
+                esac ;;
             register|bind|unbind|machines|remove)
                 # Hub administration (see README, "Hub of auto routing"). Paths can be changed in service.env for hubs with a special layout.
                 sub="$2"; shift 2
@@ -2718,18 +2959,20 @@ $b $a"
                         case "$t" in ''|\#*) continue ;; esac
                         q=$(find "$IDIR/$t" -maxdepth 1 -type f 2>/dev/null | wc -l); fl=$(find "$IDIR/$t/.failed" -type f 2>/dev/null | wc -l)
                         st=""; if [ "${1:-}" = "--check" ]; then read -ra a <<< "$args"; if ssh -n -o BatchMode=yes -o ConnectTimeout=4 "${a[@]}" noop 2>&1 | grep -q usage; then st="  reachable"; else st="  NOT reachable"; fi; fi
-                        printf '  %-12s waiting %s, failed %s%s\n' "$t" "$q" "$fl" "$st"
+                        sv=$(cut -d'|' -f1 "$SVC_REG/$t" 2>/dev/null | tr '\n' ' ')
+                        printf '  %-12s waiting %s, failed %s, services: %s%s\n' "$t" "$q" "$fl" "${sv:-not reported }" "$st"
                     done < "$RELAY" 2>/dev/null
                     echo "Senders (keys in $AK):"; rd "$AK" | grep -o ' [A-Za-z0-9._-]*-to-[A-Za-z0-9._-]*$' | sed 's/^ /  /'
                     echo "Routes ($ROUTES):"; sed 's/^\([^ ]*\) \([^ ]*\)$/  \1 -> \2/' "$ROUTES" 2>/dev/null ;;
                 remove)
                     name="${1:-}"; nm_ok "$name" || { echo "Usage: claude-service inbox remove <name> [-y]"; exit 1; }
                     if [ "${2:-}" != "-y" ]; then read -r -p "Remove $name (keys, routes, relay line; folder only if empty)? [y/N] " ans; [ "$ans" = y ] || { echo aborted; exit 1; }; fi
+                    [ -f "$SVC_REG/$name" ] && : > "$SVC_REG/$name"
                     rm_lines "$AK" " $name-to-[A-Za-z0-9._-]*\$"; rm_lines "$RELAY" "^$name "; rm_lines "$ROUTES" "(^$name | $name\$)"
                     rm -rf "$IK/$name" "$TARGET_DIR/inbox-bundle-$name.sh"
                     if [ -z "$(ls -A "$IDIR/$name" 2>/dev/null | grep -v -x -e .sent -e .failed)" ] && [ -z "$(ls -A "$IDIR/$name/.failed" 2>/dev/null)" ]; then rm -rf "$IDIR/$name" 2>/dev/null || sudo rm -rf "$IDIR/$name"; echo "removed $name"; else echo "removed $name; folder $IDIR/$name kept (not empty)"; fi ;;
                 esac ;;
-            *) echo "Usage: claude-service inbox [status|list|all|summary|done <file...> [outcome]|send <target> <name> [file]|ask <target> <name> [file] [--ticket <id>] [--wait [min]]|reply <file|ticket> [name] [file] [--to <target>] [--wait [min]]|ticket <topic>|wait <ticket> [min]|claim [min] [label]|unclaim|watch [min] [label]|register <name> --host user@addr|bind <from> <to> [--both]|unbind|machines [--check]|remove <name>]"; exit 1 ;;
+            *) echo "Usage: claude-service inbox [status|list|all|summary|done <file...> [outcome]|services [<machine>]|service add|remove <name>|send <target>[:<service>] <name> [file]|ask <target>[:<service>] <name> [file] [--ticket <id>] [--wait [min]]|reply <file|ticket> [name] [file] [--to <target>] [--wait [min]]|ticket <topic>|wait <ticket> [min]|claim [min] [label]|unclaim|watch [min] [label]|register <name> --host user@addr|bind <from> <to> [--both]|unbind|machines [--check]|remove <name>]"; exit 1 ;;
         esac ;;
     restart)
         if [ "$TARGET_BACKEND" = "agy" ]; then
