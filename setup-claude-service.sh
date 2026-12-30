@@ -3460,6 +3460,7 @@ read -r _wait_pid _ 2>/dev/null < "$TARGET_DIR/state/restart-pending" || _wait_p
 if [ -n "$_wait_pid" ] && ps -o args= -p "$_wait_pid" 2>/dev/null | grep -q 'restart-wait'; then
     rm -f "$TARGET_DIR/state/restart-pending"; kill "$_wait_pid" 2>/dev/null || true; sleep 2
     "$HOME/.local/bin/claude-service" restart --when-idle || true
+    sleep 2   # it is known as waiting from now on, so 'update' does not start a second one
 fi
 
 echo "Done (claude=$USE_CLAUDE, agy=$USE_ANTIGRAVITY). Log: $TARGET_DIR/logs/daemon.log"
