@@ -5,7 +5,7 @@ set -e
 
 # === FIRST-INSTALL DEFAULTS (override with environment variables or CLI flags) ===
 # They are written once to ~/.claude/service.env; edit that file afterwards, the watchdog re-reads it every minute.
-SCRIPT_VERSION="2.34.0"
+SCRIPT_VERSION="2.35.0"
 # Track explicit environment overrides before applying defaults
 _ENV_USE_CLAUDE="${USE_CLAUDE+set}"
 _ENV_USE_ANTIGRAVITY="${USE_ANTIGRAVITY+set}"
@@ -389,6 +389,95 @@ add_setting NTFY_NAME "# Machine prefix for ntfy login commands (/login <name>).
 add_setting RESTART_IDLE_MINUTES "# Restart after an update (2.34.0): wait until no session is working and none was used in the last N minutes" "30"
 add_setting RESTART_LATEST "# Restart after an update (2.34.0): restart at this local time (HH:MM) at the latest, also with sessions in use" "04:30"
 add_setting SHARED_MEMORY_DIR "# Shared auto-memory folder (Claude Code keeps memory per working directory, ~/.claude/projects/<dir>/memory). Every memory folder that is empty or missing becomes a link to this folder, so the Remote Control session, inbox sessions and Claude Code started by hand use the same files. A memory folder with files is never touched. Empty = off" "${SHARED_MEMORY_DIR:-}"
+add_setting REOPEN_CHATS "# Chats reopened by themselves after a restart (2.35.0), newest first, never inbox chats and never archived ones. Number, 0 = off" "3"
+add_setting REOPEN_HOURS "# Reopen only chats you used in the last N hours (2.35.0)" "24"
+# Open chats (2.35.0): remembers which chats are open, so they can be reopened after a restart
+cat > "$TARGET_DIR/open-chats.py.new" <<'EOF'
+#!/usr/bin/env python3
+"""Written by the installer, used by claude-bootstrap.sh and claude-service. Do not edit.
+open-chats.py save <tmux> <tmux session>   writes state/open-chats.json; closes reopen-* windows whose chat was archived
+open-chats.py todo <hours> <max>           prints the chats to reopen: id<TAB>folder<TAB>permission mode<TAB>name"""
+import glob, json, os, re, subprocess, sys, time
+BASE = os.path.join(os.path.expanduser("~"), ".claude")
+STATE = os.path.join(BASE, "state", "open-chats.json")
+MODES = ("acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan")
+
+def load(path, default):
+    try:
+        with open(path) as f: return json.load(f)
+    except (OSError, ValueError): return default
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=True).stdout
+
+def transcript(sid):
+    found = glob.glob(os.path.join(BASE, "projects", "*", sid + ".jsonl"))
+    return max(found, key=os.path.getmtime) if found else None
+
+def records(path):
+    with open(path, errors="replace") as f:
+        for line in f:
+            try: d = json.loads(line)
+            except ValueError: continue
+            if isinstance(d, dict): yield d
+
+def title(sid):   # the first message of the chat, like claude.ai names it
+    path = transcript(sid)
+    for d in records(path) if path else ():
+        if d.get("type") != "user" or d.get("isMeta"): continue
+        c = (d.get("message") or {}).get("content")
+        for t in [c] if isinstance(c, str) else [b.get("text") or "" for b in c or [] if isinstance(b, dict)]:
+            t = re.sub(r"^\W+", "", " ".join(t.split())) if not t.lstrip().startswith("<") else ""
+            if t: return t[:50].strip()
+    return "chat " + sid[:8]
+
+def save(tmux, session):
+    old = {c["id"]: c for c in load(STATE, [])}
+    kids = {}
+    for line in run("ps", "-ax", "-o", "pid=", "-o", "ppid=").splitlines():
+        pid, ppid = line.split(); kids.setdefault(int(ppid), []).append(int(pid))
+    chats, archived = [], []
+    for line in run(tmux, "list-panes", "-s", "-t", "=" + session, "-F", "#{pane_pid} #{window_name}").splitlines():
+        pid, win = line.split(" ", 1)
+        if win.startswith("inbox-"): continue
+        todo = [int(pid)]
+        while todo:
+            p = todo.pop()
+            d = load(os.path.join(BASE, "sessions", "%d.json" % p), None)
+            if not d or not d.get("sessionId"):
+                todo += kids.get(p, []); continue   # below a chat are only its own commands
+            sid = d["sessionId"]
+            # Archived: a chat of the server is gone at once; one in its own window stays, loses its id and says so
+            if not d.get("bridgeSessionId") and win.startswith("reopen-"):
+                text = " ".join(run(tmux, "capture-pane", "-p", "-J", "-t", "=%s:%s" % (session, win)).split())
+                if "ended or archived" in text:
+                    if d.get("status") != "busy": archived.append(win)
+                    continue
+            was = old.get(sid, {})
+            chats.append({"id": sid, "cwd": d.get("cwd") or "", "title": was.get("title") or title(sid),
+                          "last": d["promptedAt"] / 1000 if d.get("promptedAt") else was.get("last") or (d.get("startedAt") or 0) / 1000})
+    with open(STATE + ".tmp", "w") as f: json.dump(chats, f, indent=1)
+    os.chmod(STATE + ".tmp", 0o600); os.replace(STATE + ".tmp", STATE)
+    for win in archived:
+        run(tmux, "kill-window", "-t", "=%s:%s" % (session, win)); print("Closed %s: its chat was archived" % win)
+
+def todo(hours, limit):
+    live = set()
+    for path in glob.glob(os.path.join(BASE, "sessions", "*.json")):
+        d = load(path, {})
+        try: os.kill(int(d["pid"]), 0); live.add(d["sessionId"])
+        except (KeyError, ValueError, OSError): pass
+    chats = [c for c in load(STATE, []) if c["last"] >= time.time() - hours * 3600 and c["id"] not in live
+             and re.fullmatch(r"[0-9a-f-]{36}", c["id"]) and os.path.isdir(c["cwd"]) and transcript(c["id"])]
+    for c in sorted(chats, key=lambda c: -c["last"])[:limit]:
+        mode = "default"
+        for d in records(transcript(c["id"])): mode = d.get("permissionMode") or mode
+        print("\t".join([c["id"], c["cwd"], mode if mode in MODES else "default", c["title"] + " (reopened)"]))
+
+if sys.argv[1] == "save": save(*sys.argv[2:4])
+else: todo(float(sys.argv[2]), int(sys.argv[3]))
+EOF
+mv -f "$TARGET_DIR/open-chats.py.new" "$TARGET_DIR/open-chats.py"
 # Inbox services (2.33.0): helpers shared by the watchdog and claude-service
 cat > "$TARGET_DIR/inbox-services.sh.new" <<'EOF'
 # Written by the installer, sourced by claude-bootstrap.sh and claude-service. Do not edit: your services are in inbox-services.conf.
@@ -474,6 +563,7 @@ last_sync=0
 running_mode=""
 agy_running_mode=""
 agy_running_name=""
+reopen_pid=""
 ntfy_pid=""
 ntfy_sig=""
 NTFY_PID_FILE="$TARGET_DIR/state/ntfy-login.pid"
@@ -807,6 +897,38 @@ inbox_reap_session() {   # $1 = tmux session, $2 = window prefix (inbox- or agy-
 inbox_reap() {   # close inbox session windows across both Claude and Antigravity tmux sessions
     "$TMUX" has-session -t "$SESSION" 2>/dev/null && inbox_reap_session "$SESSION" "inbox-"
     "$TMUX" has-session -t "$AGY_SESSION" 2>/dev/null && inbox_reap_session "$AGY_SESSION" "agy-inbox-"
+}
+server_running() {   # is the Remote Control server itself there? Inbox and reopened chats have their own windows and can outlive it
+    "$TMUX" list-windows -t "=$SESSION" -F '#W' 2>/dev/null | grep -qvE '^(inbox|reopen)-'
+}
+chats_save() {   # remembers the open chats every minute (2.35.0); not while they are being reopened, or the list would lose them
+    [ "$CLAUDE_MODE" = "server" ] && server_running || return 0
+    [ -n "$reopen_pid" ] && kill -0 "$reopen_pid" 2>/dev/null && return 0
+    python3 -I "$TARGET_DIR/open-chats.py" save "$TMUX" "$SESSION" || echo "[$(date)] Could not save the list of open chats"
+}
+chats_reopen() {   # after a (re)start of the server: the chats of the last REOPEN_HOURS come back in their own windows, with their history (new links)
+    local max="${REOPEN_CHATS:-3}" h="${REOPEN_HOURS:-24}" id cwd mode name win i ready pane free
+    [[ "$max" =~ ^[0-9]+$ ]] || max=3; [[ "$h" =~ ^[0-9]+$ ]] || h=24
+    [ "$max" -gt 0 ] || return 0
+    python3 -I "$TARGET_DIR/open-chats.py" todo "$h" "$max" | while IFS=$'\t' read -r id cwd mode name; do
+        free=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+        if [ -n "$free" ] && [ "$free" -lt "${REOPEN_MIN_MB:-600}" ]; then echo "[$(date)] Not reopened, only $free MB memory free: $name ($id)"; continue; fi
+        win="reopen-${id%%-*}"
+        echo "[$(date)] Reopening chat '$name'"
+        "$TMUX" new-window -d -t "$SESSION" -n "$win" -c "$cwd" \
+            "$(token_prefix)$(printf '%q' "$CLAUDE") --resume $id --permission-mode $mode --remote-control $(printf '%q' "$name")" </dev/null || continue
+        # a long or old chat asks "Resume this conversation?": confirm it once, or the chat never answers
+        ready=0
+        for i in $(seq 20); do
+            sleep "${REOPEN_STEP:-2}"
+            pane=$("$TMUX" capture-pane -p -J -t "=$SESSION:$win" 2>/dev/null) || break
+            if grep -q 'Resume this conversation?' <<<"$pane"; then
+                grep -qE '❯ *1\. Resume' <<<"$pane" && { "$TMUX" send-keys -t "=$SESSION:$win" Enter; break; }
+            elif grep -q 'remote-control is active' <<<"$pane"; then
+                ready=$((ready + 1)); [ "$ready" -ge 4 ] && break
+            fi
+        done
+    done
 }
 secret_check() {   # 2.30.0: secret files (*secret-*.gpg, OpenPGP) are moved to INBOX_DIR/secrets/ and never start a session; one ledger line each
     local d="${INBOX_DIR:-$HOME/inbox}" f n m
@@ -1212,7 +1334,7 @@ while true; do
             fi
 
             # Keep the session alive
-            if ! "$TMUX" has-session -t "$SESSION" 2>/dev/null; then
+            if ! server_running; then
                 if ! "$CLAUDE" auth status 2>/dev/null | grep -q '"loggedIn": *true'; then
                     echo "[$(date)] Claude is not signed in (waiting for login)"
                     auto_trigger_login claude
@@ -1335,10 +1457,13 @@ PY2
                 fi
                 CMD="$(token_prefix)$CMD"
                 if [ -n "$PREFIX" ]; then CMD="$PREFIX bash -c $(printf '%q' "$CMD")"; fi
-                "$TMUX" new-session -d -s "$SESSION" -c "$WORK_DIR" "$CMD"
+                # inbox or reopened chats can still be open when only the server ended: then it gets a new window next to them
+                if "$TMUX" has-session -t "=$SESSION" 2>/dev/null; then "$TMUX" new-window -d -t "$SESSION" -c "$WORK_DIR" "$CMD"
+                else "$TMUX" new-session -d -s "$SESSION" -c "$WORK_DIR" "$CMD"; fi
                 running_mode="$CLAUDE_MODE"
                 last_login_notify_claude=0
                 sleep 5
+                if [ "$CLAUDE_MODE" = "server" ]; then chats_reopen & reopen_pid=$!; fi
                 fi
             fi
         else
@@ -1453,6 +1578,7 @@ PY2
     fi
 
     login_poll
+    [ "$USE_CLAUDE" = "yes" ] && chats_save
 
     if [ "$INBOX_WATCH" = "yes" ]; then
         inbox_relay
@@ -2041,6 +2167,10 @@ restart_wait() {
 full_restart() {   # $1 = delay in seconds. Ends the tmux sessions too, so new settings apply. systemd does that by itself; launchd leaves
     # them running, so on macOS they are closed first. Detached, because the caller may run inside one of these sessions.
     rm -f "$RESTART_PENDING"
+    # the newest list of open chats, for reopening them afterwards (2.35.0)
+    if [ "${CLAUDE_MODE:-server}" = "server" ] && tmux has-session -t "=$SESSION" 2>/dev/null; then
+        python3 -I "$TARGET_DIR/open-chats.py" save "$(command -v tmux)" "$SESSION" 2>/dev/null || true
+    fi
     if [[ "$OSTYPE" == "darwin"* ]]; then
         nohup sh -c "sleep ${1:-0}; tmux kill-session -t '=$SESSION'; tmux kill-session -t '=$AGY_SESSION'; launchctl kickstart -k gui/$(id -u)/com.anthropic.claude" >/dev/null 2>&1 &
     elif [ "${1:-0}" = 0 ]; then
@@ -3323,6 +3453,13 @@ EOF
     # NO_RESTART=yes: do not restart now (restarting stops the running session when this is run from inside it); the new watchdog runs from the next restart
     if [ "${NO_RESTART:-}" = "yes" ]; then echo "NO_RESTART=yes: claude.service not restarted"; else systemctl --user restart claude.service; fi
     loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes || sudo loginctl enable-linger "$USER"
+fi
+
+# A restart that already waits (2.34.0) still runs the old code: replace it, so the open chats are saved right before the restart
+read -r _wait_pid _ 2>/dev/null < "$TARGET_DIR/state/restart-pending" || _wait_pid=""
+if [ -n "$_wait_pid" ] && ps -o args= -p "$_wait_pid" 2>/dev/null | grep -q 'restart-wait'; then
+    rm -f "$TARGET_DIR/state/restart-pending"; kill "$_wait_pid" 2>/dev/null || true; sleep 2
+    "$HOME/.local/bin/claude-service" restart --when-idle || true
 fi
 
 echo "Done (claude=$USE_CLAUDE, agy=$USE_ANTIGRAVITY). Log: $TARGET_DIR/logs/daemon.log"
